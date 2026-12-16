@@ -15,6 +15,10 @@ on:
         description: "同时编译全部 kmod 模块并打包（适合自建 kmod 源）"
         type: boolean
         default: false
+      release_tag:
+        description: "自定义 Release git tag（留空 = 自动 zwrt-日期-sha；dae 版可填 v2026.12.18）"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -22,7 +26,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 360
     env:
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: file_macro,locale,time_macros
@@ -151,9 +155,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.zwrt.outputs.tag }}
-          name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
+          tag_name: ${{ inputs.release_tag || steps.zwrt.outputs.tag }}
+          name: "ZWRT ${{ inputs.release_tag || steps.zwrt.outputs.tag }}"
           body: |
             - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
             - Config: `${{ inputs.config_file || 'configs/my.config' }}`
+            - Build run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            - Device: ZTE ZXHN F7005MV3 (`zte_f7005mv3`), Linux 7.3
+            - 详细说明见 [configs/my.config](https://github.com/${{ github.repository }}/blob/next/${{ inputs.config_file || 'configs/my.config' }}) 与 [.github/workflows/build-zwrt.yml](https://github.com/${{ github.repository }}/blob/next/.github/workflows/build-zwrt.yml)
           files: release/*
