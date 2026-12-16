@@ -117,9 +117,11 @@ jobs:
           # 防止自定义包符号被 defconfig 静默丢弃：逐项核验
           for sym in luci-theme-maofan luci-app-maofan maofan-data maofan-stun \
                      luci-app-lucky lucky luci-app-zerotier zerotier \
-                     luci-app-prism luci-app-upnp luci-app-wol; do
+                     luci-app-prism luci-app-dae dae luci-app-upnp luci-app-wol; do
             grep -q "^CONFIG_PACKAGE_${sym}=y" .config || { echo "::error::missing CONFIG_PACKAGE_${sym} after defconfig"; exit 1; }
           done
+          grep -q "^CONFIG_KERNEL_DEBUG_INFO_BTF=y" .config || { echo "::error::KERNEL_DEBUG_INFO_BTF not set"; exit 1; }
+          grep -q "^CONFIG_KERNEL_XDP_SOCKETS=y" .config || { echo "::error::KERNEL_XDP_SOCKETS not set"; exit 1; }
 
       - name: Download sources
         working-directory: zwrt
