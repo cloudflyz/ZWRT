@@ -156,7 +156,6 @@ jobs:
           grep -q "^CONFIG_KERNEL_DEBUG_INFO_BTF=y" .config || { echo "::error::KERNEL_DEBUG_INFO_BTF not set"; exit 1; }
           grep -q "^CONFIG_KERNEL_XDP_SOCKETS=y" .config || { echo "::error::KERNEL_XDP_SOCKETS not set"; exit 1; }
           # 机型符号：从机型 config 里取，必须被 defconfig 保留
-          DEVSYM=$(grep -oE '^CONFIG_TARGET_zte_zx279133_DEVICE_[a-z0-9_]+=y' "configs/devices/${DEVICE}.config" | head -1)
           [ -n "$DEVSYM" ] || { echo "::error::configs/devices/${DEVICE}.config 没有 DEVICE 选择行"; exit 1; }
           grep -q "^${DEVSYM}$" .config || { echo "::error::${DEVSYM} not kept after defconfig"; exit 1; }
           # 显式钉 fw4，避免 legacy firewall 被错选导致 rootfs 冲突
