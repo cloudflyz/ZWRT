@@ -264,7 +264,7 @@ jobs:
             echo ""
             echo "## 本次构建"
             echo ""
-            echo "- 版本：\`${VERSION}\`（Tag \`${TAG}\`；产物文件名前缀 \`zwrt-v<版本>-\`，固件内 \`/etc/openwrt_version\` 同值）"
+            echo "- 版本：\`${VERSION}\`（Tag \`${TAG}\`；产物文件名前缀 \`zwrt-v<版本>-\`，固件 \`/etc/openwrt_release\` 的 \`DISTRIB_RELEASE\` 同值）"
             echo "- 机型：\`${DEVICE}\` (\`configs/devices/${DEVICE}.config\`)"
             echo "- 公共配置：\`configs/common.config\`"
             echo "- 源码：\`fxfall/ZWRT@next\` (\`${{ steps.zwrt.outputs.sha }}\`)"
