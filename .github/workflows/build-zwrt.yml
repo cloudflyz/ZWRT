@@ -144,6 +144,8 @@ jobs:
           fi
           cd zwrt
           make defconfig
+          # 注意：此时 cwd 已是 zwrt/，config 仓库文件用 ../configs
+          DEVSYM=$(grep -oE '^CONFIG_TARGET_zte_zx279133_DEVICE_[a-z0-9_]+=y' "../configs/devices/${DEVICE}.config" | head -1)
           # 防止自定义包符号被 defconfig 静默丢弃：逐项核验
           for sym in luci-theme-maofan luci-app-maofan maofan-data maofan-stun \
                      luci-app-lucky lucky luci-app-zerotier zerotier \
