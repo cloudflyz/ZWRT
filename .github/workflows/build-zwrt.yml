@@ -8,7 +8,7 @@ on:
         required: true
         default: "f7005mv3"
       release_tag:
-        description: "Release git tag（留空 = v<日期>-<机型>，如 v2026.12.20-f7005mv3）"
+        description: "Release git tag（留空 = v<YYYY.MM.DD>-<机型>，日期按 CST；包文件名自动带版本）"
         required: false
         default: ""
       enable_ccache:
@@ -76,14 +76,45 @@ jobs:
 
       - name: Clone fxfall/ZWRT (next)
         id: zwrt
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
           SHA=$(git -C zwrt rev-parse --short HEAD)
-          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          DATE=$(TZ='Asia/Shanghai' date +'%Y.%m.%d')
           DEV="${{ steps.dev.outputs.device }}"
+          TAG="${RELEASE_TAG}"
+          if [ -z "$TAG" ]; then
+            TAG="v${DATE}-${DEV}"
+            # 同日重复构建：tag 已存在时追加短 sha，保持 tag 唯一（版本号仍是 v<日期>）
+            if [ -n "$(git ls-remote --tags https://github.com/${{ github.repository }}.git "refs/tags/${TAG}" 2>/dev/null)" ]; then
+              TAG="${TAG}-${SHA}"
+            fi
+          fi
+          # 版本号 = tag 的 vYYYY.MM.DD 段，写进文件名与固件版本信息
+          VER=$(printf '%s' "$TAG" | grep -oE '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}' || true)
+          [ -n "$VER" ] || VER="$TAG"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
           echo "auto_tag=v${DATE}-${DEV}" >> "$GITHUB_OUTPUT"
-          echo "tag=v${DATE}-${DEV}-${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Tag=${TAG} Version=${VER}"
+
+      # 内核默认只有 CUBIC；打开 BBR + FQ 并把默认拥塞控制设为 BBR
+      - name: Enable BBR + FQ in kernel config
+        run: |
+          set -euo pipefail
+          CFG=zwrt/target/linux/zte/zx279133/config-7.3
+          sed -i \
+            -e 's/^# CONFIG_TCP_CONG_BBR is not set$/CONFIG_TCP_CONG_BBR=y/' \
+            -e 's/^CONFIG_DEFAULT_TCP_CONG="cubic"$/CONFIG_DEFAULT_TCP_CONG="bbr"/' \
+            -e 's/^CONFIG_NET_SCH_FQ=m$/CONFIG_NET_SCH_FQ=y/' \
+            -e 's/^CONFIG_DEFAULT_NET_SCH="fq_codel"$/CONFIG_DEFAULT_NET_SCH="fq"/' \
+            "$CFG"
+          for pat in '^CONFIG_TCP_CONG_BBR=y$' '^CONFIG_DEFAULT_TCP_CONG="bbr"$' '^CONFIG_NET_SCH_FQ=y$' '^CONFIG_DEFAULT_NET_SCH="fq"$'; do
+            grep -q "$pat" "$CFG" || { echo "::error::kernel config patch failed: $pat"; exit 1; }
+          done
+          grep -nE 'TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_FQ=|DEFAULT_NET_SCH' "$CFG"
 
       # 必须在 git clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
       - name: Restore ccache & dl cache
@@ -134,6 +165,7 @@ jobs:
           DEVICE: ${{ steps.dev.outputs.device }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
           ALL_KMODS: ${{ inputs.all_kmods || false }}
+          VERSION: ${{ steps.zwrt.outputs.version }}
         run: |
           cat configs/common.config "configs/devices/${DEVICE}.config" > zwrt/.config
           if [ "${ENABLE_CCACHE}" = "true" ]; then
@@ -142,8 +174,20 @@ jobs:
           if [ "${ALL_KMODS}" = "true" ]; then
             echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
           fi
+          # 版本号写进固件元数据与产物文件名：zwrt-v<日期>-zte-zx279133-<机型>-...
+          cat >> zwrt/.config <<EOF
+          CONFIG_IMAGEOPT=y
+          CONFIG_VERSIONOPT=y
+          CONFIG_VERSION_DIST="ZWRT"
+          CONFIG_VERSION_NUMBER="${VERSION}"
+          CONFIG_VERSION_FILENAMES=y
+          # CONFIG_VERSION_CODE_FILENAMES is not set
+          EOF
           cd zwrt
           make defconfig
+          # 版本选项必须被 defconfig 保留，否则出包文件名不会带版本
+          grep -q '^CONFIG_VERSION_FILENAMES=y$' .config || { echo "::error::CONFIG_VERSION_FILENAMES not kept after defconfig"; exit 1; }
+          grep -qF "CONFIG_VERSION_NUMBER=\"${VERSION}\"" .config || { echo "::error::CONFIG_VERSION_NUMBER not kept after defconfig"; exit 1; }
           # 注意：此时 cwd 已是 zwrt/，config 仓库文件用 ../configs
           DEVSYM=$(grep -oE '^CONFIG_TARGET_zte_zx279133_DEVICE_[a-z0-9_-]+=y' "../configs/devices/${DEVICE}.config" | head -1)
           # 防止自定义包符号被 defconfig 静默丢弃：逐项核验
@@ -198,6 +242,7 @@ jobs:
           DEVICE: ${{ steps.dev.outputs.device }}
           NOTES: ${{ steps.dev.outputs.notes }}
           TAG: ${{ inputs.release_tag || steps.zwrt.outputs.tag }}
+          VERSION: ${{ steps.zwrt.outputs.version }}
         run: |
           set -euo pipefail
           {
@@ -207,6 +252,7 @@ jobs:
             echo ""
             echo "## 本次构建"
             echo ""
+            echo "- 版本：\`${VERSION}\`（Tag \`${TAG}\`；产物文件名前缀 \`zwrt-v<版本>-\`，固件内 \`/etc/openwrt_version\` 同值）"
             echo "- 机型：\`${DEVICE}\` (\`configs/devices/${DEVICE}.config\`)"
             echo "- 公共配置：\`configs/common.config\`"
             echo "- 源码：\`fxfall/ZWRT@next\` (\`${{ steps.zwrt.outputs.sha }}\`)"
@@ -219,6 +265,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || steps.zwrt.outputs.tag }}
-          name: "ZWRT ${{ steps.dev.outputs.device }} ${{ inputs.release_tag || steps.zwrt.outputs.tag }}"
+          name: "ZWRT ${{ steps.dev.outputs.device }} ${{ steps.zwrt.outputs.version }}"
           body_path: release-body.md
           files: release/*
