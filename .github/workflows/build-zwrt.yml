@@ -8,7 +8,7 @@ on:
         required: true
         default: "f7005mv3"
       release_tag:
-        description: "Release git tag（留空 = v<YYYY.MM.DD>-<机型>，日期按 CST；包文件名自动带版本）"
+        description: "Release git tag（留空 = v<YYYY.MM.DD>-<机型>，同日再发自动 v<YYYY.MM.DD>-02-<机型>；包文件名自动带版本）"
         required: false
         default: ""
       enable_ccache:
@@ -84,15 +84,22 @@ jobs:
           DATE=$(TZ='Asia/Shanghai' date +'%Y.%m.%d')
           DEV="${{ steps.dev.outputs.device }}"
           TAG="${RELEASE_TAG}"
+          tag_exists() { [ -n "$(git ls-remote --tags https://github.com/${{ github.repository }}.git "refs/tags/$1" 2>/dev/null)" ]; }
           if [ -z "$TAG" ]; then
+            # 当天第一版 v<日期>-<机型>；同日再发自动递增 v<日期>-02-<机型>、-03-…
             TAG="v${DATE}-${DEV}"
-            # 同日重复构建：tag 已存在时追加短 sha，保持 tag 唯一（版本号仍是 v<日期>）
-            if [ -n "$(git ls-remote --tags https://github.com/${{ github.repository }}.git "refs/tags/${TAG}" 2>/dev/null)" ]; then
-              TAG="${TAG}-${SHA}"
+            if tag_exists "$TAG"; then
+              n=2
+              while :; do
+                cand=$(printf 'v%s-%02d-%s' "$DATE" "$n" "$DEV")
+                if ! tag_exists "$cand"; then TAG="$cand"; break; fi
+                n=$((n+1))
+                [ "$n" -lt 100 ] || { echo "::error::no free same-day tag under v${DATE}-NN-${DEV}"; exit 1; }
+              done
             fi
           fi
-          # 版本号 = tag 的 vYYYY.MM.DD 段，写进文件名与固件版本信息
-          VER=$(printf '%s' "$TAG" | grep -oE '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}' || true)
+          # 版本号 = tag 里的 vYYYY.MM.DD 或 vYYYY.MM.DD-NN，写进文件名与固件版本信息
+          VER=$(printf '%s' "$TAG" | grep -oE '^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(-[0-9]{2})?' || true)
           [ -n "$VER" ] || VER="$TAG"
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
           echo "auto_tag=v${DATE}-${DEV}" >> "$GITHUB_OUTPUT"
