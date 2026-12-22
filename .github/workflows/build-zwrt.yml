@@ -159,6 +159,17 @@ jobs:
           git clone --depth=1 https://github.com/gdy666/luci-app-lucky.git /tmp/lucky-src
           cp -r /tmp/lucky-src/lucky /tmp/lucky-src/luci-app-lucky package/custom/
 
+          # 拥塞控制默认 bbr（内核已按 CONFIG_DEFAULT_TCP_CONG="bbr" + CONFIG_DEFAULT_NET_SCH="fq" 编译）：
+          # 上游 firewall4 的 tcpcca 默认值 cubic 会在 fw4 启动时把内核默认覆盖回去，这里把补丁里的默认值改成 bbr，
+          # 新刷与保配置升级都会生效（fw4 启动时 apply_tcpcca 写入 /proc/sys/net/ipv4/tcp_congestion_control）。
+          sed -i 's/tcpcca: \[ "identifier", "cubic" \]/tcpcca: [ "identifier", "bbr" ]/' \
+            package/network/config/firewall4/patches/006-fw4-support-tcp-congestion-control.patch
+          grep -n 'tcpcca: \[ "identifier"' package/network/config/firewall4/patches/006-fw4-support-tcp-congestion-control.patch
+          # qdisc 显式兜底 fq
+          mkdir -p package/base-files/files/etc/sysctl.d
+          printf 'net.core.default_qdisc = fq\n' > package/base-files/files/etc/sysctl.d/99-zwrt-default-qdisc.conf
+          cat package/base-files/files/etc/sysctl.d/99-zwrt-default-qdisc.conf
+
           ls -1 package/custom/
 
       - name: Update & install feeds
@@ -199,7 +210,7 @@ jobs:
           DEVSYM=$(grep -oE '^CONFIG_TARGET_zte_zx279133_DEVICE_[a-z0-9_-]+=y' "../configs/devices/${DEVICE}.config" | head -1)
           # 防止自定义包符号被 defconfig 静默丢弃：逐项核验
           for sym in luci-theme-maofan luci-app-maofan maofan-data maofan-stun \
-                     luci-app-lucky lucky luci-app-zerotier zerotier \
+                     luci-app-lucky lucky luci-app-tailscale-community tailscale \
                      luci-app-prism luci-app-dae dae luci-app-upnp luci-app-wol \
                      luci-app-zte-iptv zte-iptv-omcproxy zte-iptv-msd; do
             # 机型 config 显式关闭的包（如 sr1010 因 41MiB 槽位去掉 lucky）不要求存在

@@ -1,6 +1,6 @@
 # configs 目录
 
-- `common.config` — 所有机型共用的包 / 内核选项（dae、prism、IPTV、MaoFan、Lucky、ZeroTier、upnp、wol、fwupdate、firewall4、BTF）
+- `common.config` — 所有机型共用的包 / 内核选项（dae、prism、IPTV、MaoFan、Lucky、Tailscale、upnp、wol、fwupdate、firewall4、BTF）
 - `devices/<机型>.config` — 只写 target + 机型选择（3 行）
 - `../docs/release-notes/<机型>.md` — 该机型的 Release 说明（机型介绍、包含的固件、刷机方式）
 
