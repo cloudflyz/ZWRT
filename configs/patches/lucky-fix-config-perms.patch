@@ -1,0 +1,41 @@
+diff --git a/lucky/files/lucky.init b/lucky/files/lucky.init
+index 45087fa..3dade66 100644
+--- a/lucky/files/lucky.init
++++ b/lucky/files/lucky.init
+@@ -25,6 +25,17 @@ validate_config_dir() {
+ 	return 1
+ }
+ 
++fix_config_perms() {
++	local dir="$1" f
++	[ -f /etc/config/lucky ] && [ ! -L /etc/config/lucky ] && chmod 600 /etc/config/lucky 2> /dev/null
++	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
++	chmod 700 "$dir" 2> /dev/null
++	for f in "$dir"/* "$dir"/.*; do
++		case "${f##*/}" in . | ..) continue ;; esac
++		[ -f "$f" ] && [ ! -L "$f" ] && chmod 600 "$f" 2> /dev/null
++	done
++}
++
+ start_instance() {
+ 	local section="$1"
+ 	local enabled config_dir logger_enabled marker usage
+@@ -37,6 +48,8 @@ start_instance() {
+ 	validate_config_dir "$config_dir" || return 1
+ 	umask 077
+ 	mkdir -p "$config_dir" || return 1
++	# core 首次初始化会按 procd 的默认 umask 生成 0644，LuCI 只接受 0600
++	fix_config_perms "$config_dir"
+ 	if [ -L "$config_dir/admin.toml" ] || [ -L "$config_dir/lucky_base.lkcf" ]; then
+ 		logger -t lucky -p daemon.err "Cannot safely load administrator configuration. Check the core version and file type."
+ 		return 1
+@@ -53,7 +66,8 @@ start_instance() {
+ 	done
+ 
+ 	procd_open_instance "$section"
+-	procd_set_param command "$PROG" -cd "$config_dir"
++	# 用 umask 077 启动，保证 core 新建的配置/基础配置为 0600（否则 LuCI 判为不安全权限）
++	procd_set_param command /bin/sh -c 'umask 077; exec "$1" -cd "$2"' _ "$PROG" "$config_dir"
+ 	procd_set_param respawn 3600 5 5
+ 	procd_set_param stderr 1
+ 	[ "$logger_enabled" -eq 1 ] && procd_set_param stdout 1

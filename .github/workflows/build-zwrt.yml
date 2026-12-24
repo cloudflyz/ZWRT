@@ -159,6 +159,16 @@ jobs:
           git clone --depth=1 https://github.com/gdy666/luci-app-lucky.git /tmp/lucky-src
           cp -r /tmp/lucky-src/lucky /tmp/lucky-src/luci-app-lucky package/custom/
 
+          # Lucky 权限修复：lucky core 首次初始化按 procd 默认 umask 生成 0644 的
+          # lucky_base.lkcf / admin.toml，而 LuCI（lucky_core.lua 的 base_key/read_cache）
+          # 只接受 0600，于是报 "Cannot safely read base configuration; check its size
+          # and permissions, then refresh"（上游 issue/PR gdy666/luci-app-lucky#11，未合并）。
+          # 该 patch 在启动前 chmod + 用 umask 077 包裹 core 进程。
+          patch -p1 -d package/custom < ../configs/patches/lucky-fix-config-perms.patch
+          sh -n package/custom/lucky/files/lucky.init
+          grep -q 'fix_config_perms' package/custom/lucky/files/lucky.init
+          grep -q "umask 077; exec" package/custom/lucky/files/lucky.init
+
           # 拥塞控制默认 bbr（内核已按 CONFIG_DEFAULT_TCP_CONG="bbr" + CONFIG_DEFAULT_NET_SCH="fq" 编译）：
           # 上游 firewall4 的 tcpcca 默认值 cubic 会在 fw4 启动时把内核默认覆盖回去，这里把补丁里的默认值改成 bbr，
           # 新刷与保配置升级都会生效（fw4 启动时 apply_tcpcca 写入 /proc/sys/net/ipv4/tcp_congestion_control）。
