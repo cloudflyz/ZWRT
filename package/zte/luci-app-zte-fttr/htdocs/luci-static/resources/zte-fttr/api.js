@@ -25,6 +25,21 @@ function isGenericOnuName(val) {
 	return /^(FTTR-ONU-\d+|ZTE[- ]FTTR[- ](Sub-)?ONU|Mesh Agent|ONU|已登记.*|-)$/i.test(s);
 }
 
+/* Dotted-quad IPv4 only */
+function validIPv4(ip) {
+	var s = String(ip == null ? '' : ip);
+	return /^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(s) &&
+		s.split('.').every(function(o) { return Number(o) <= 255; });
+}
+
+/* Web UI of a slave: LuCI on ZWRT, / on stock firmware; '' when unknown */
+function onuWebUrl(o) {
+	var w = (o && o.web) || {};
+	if (!validIPv4(w.ip))
+		return '';
+	return 'http://' + w.ip + (w.path === '/cgi-bin/luci/' ? '/cgi-bin/luci/' : '/');
+}
+
 function enrichDashboardWithZmesh(data, zmeshData) {
 	if (!data || !Array.isArray(data.onus) || data.onus.length === 0)
 		return data;
@@ -56,6 +71,14 @@ function enrichDashboardWithZmesh(data, zmeshData) {
 			((o.onu_id >= 0 && byOnuId[String(o.onu_id)]) ? byOnuId[String(o.onu_id)] : null);
 		if (!mn && o.online && onlineOnus.length === 1 && fttrNodes.length === 1)
 			mn = fttrNodes[0];
+
+		/* Address the Mesh agent reported (or zmesh resolved) wins */
+		if (mn && validIPv4(mn.ip)) {
+			var wPath = (o.web && o.web.path) || '/';
+			if (mn.fttr_zwrt === true || mn.proto === 'zmesh-ext' || mn.proto === 'owrt-ubus')
+				wPath = '/cgi-bin/luci/';
+			o.web = { ip: String(mn.ip), path: wPath, source: 'mesh' };
+		}
 
 		var rawModel = String(o.model || '').trim();
 		var zModel = mn ? String(mn.model || mn.product_name || '').trim() : '';
@@ -107,6 +130,26 @@ var callSetGlobal = rpc.declare({
 	expect: { '': {} }
 });
 
+var callSetLoid = rpc.declare({
+	object: 'luci.zte_fttr',
+	method: 'set_loid',
+	params: ['payload'],
+	expect: { '': {} }
+});
+
+var callGetMgmtLeases = rpc.declare({
+	object: 'luci.zte_fttr',
+	method: 'get_mgmt_leases',
+	expect: { '': {} }
+});
+
+var callSetMgmt = rpc.declare({
+	object: 'luci.zte_fttr',
+	method: 'set_mgmt',
+	params: ['payload'],
+	expect: { '': {} }
+});
+
 var callSaveOnu = rpc.declare({
 	object: 'luci.zte_fttr',
 	method: 'save_onu',
@@ -134,7 +177,7 @@ function ensureCss() {
 	var link = document.createElement('link');
 	link.id = CSS_ID;
 	link.rel = 'stylesheet';
-	link.href = L.resource('zte-fttr/zte-fttr.css') + '?v=1.0.1';
+	link.href = L.resource('zte-fttr/zte-fttr.css') + '?v=1.0.2';
 	document.head.appendChild(link);
 }
 
@@ -168,6 +211,12 @@ function fmtBytes(n) {
 	return (i === 0 ? v.toFixed(0) : v.toFixed(2)) + ' ' + u[i];
 }
 
+/* Why the master took a slave offline, as far as it knows */
+function offlineText(reason) {
+	return reason === 'power_off' ? '离线（断电）' :
+		reason === 'no_signal' ? '离线（收不到光信号）' : '离线';
+}
+
 function opticalStroke(dbm, online, blocked) {
 	if (!online || blocked) return 'var(--zfttr-err)';
 	var n = Number(dbm);
@@ -175,6 +224,32 @@ function opticalStroke(dbm, online, blocked) {
 	if (n >= -25.0) return 'var(--zfttr-ok)';
 	if (n >= -28.0) return 'var(--zfttr-warn)';
 	return 'var(--zfttr-err)';
+}
+
+/* Which path upstream from the slaves takes now, not which one was asked for */
+var upstreamErrors = {
+	'unsupported': '当前 RX hash 布局不支持',
+	'fttr0_down': 'fttr0 未启用或未 UP',
+	'client_isolate': '客户端隔离已开启',
+	'no_driver': '驱动不支持',
+	'inactive': '驱动已停用'
+};
+
+function upstreamPath(data) {
+	var cfg = (data && data.config) || {};
+	var olt = (data && data.olt) || {};
+
+	if (olt.hw_upstream_active == null)
+		return { tone: 'muted', text: '未知（服务未运行）' };
+	if (olt.hw_upstream_active)
+		return { tone: 'ok', text: 'NPU 硬件转发' };
+	if (cfg.hw_upstream === true)
+		return {
+			tone: 'warn',
+			text: '已开启但未生效，仍走 CPU（' +
+				(upstreamErrors[olt.hw_upstream_error] || olt.hw_upstream_error || '原因未知') + '）'
+		};
+	return { tone: 'muted', text: 'CPU 转发' };
 }
 
 function pill(tone, text) {
@@ -297,7 +372,7 @@ function renderTopologySvg(data, selectedSn, onSelectOnu) {
 		}));
 
 		var distTxt = (o.online && o.distance_m > 0) ? (o.distance_m.toFixed(1) + 'm | ') : '';
-		var pwrTxt = o.online ? (distTxt + fmtDbm(o.onu_rx_dbm !== null ? o.onu_rx_dbm : o.olt_rx_dbm)) : (o.blocked ? '已隔离' : '离线');
+		var pwrTxt = o.online ? (distTxt + fmtDbm(o.onu_rx_dbm !== null ? o.onu_rx_dbm : o.olt_rx_dbm)) : (o.blocked ? '已隔离' : offlineText(o.offline_reason));
 		var titleName = o.display_name || o.alias || o.sn || 'ONU';
 		var subLabel = (o.model && o.model !== titleName) ? o.model : (o.sn || 'ONU');
 		var g = svgEl('g', { 'class': 'zfttr-node-box' }, [
@@ -367,7 +442,7 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 		}
 	}, confirmLabel || '确认');
 
-	ui.showModal(title || '操作确认', [
+	ui.showModal([ title || '操作确认' ], [
 		E('div', { 'class': 'zfttr-modal' }, [
 			errEl,
 			E('p', { 'style': 'margin:0 0 14px;white-space:pre-line;line-height:1.55;' }, [ message || '' ]),
@@ -382,13 +457,20 @@ function confirmModal(title, message, confirmLabel, onConfirm, onCancel) {
 return baseclass.extend({
 	ensureCss: ensureCss,
 	getDashboard: getDashboard,
+	validIPv4: validIPv4,
+	onuWebUrl: onuWebUrl,
 	setGlobal: callSetGlobal,
+	setLoid: callSetLoid,
+	getMgmtLeases: callGetMgmtLeases,
+	setMgmt: callSetMgmt,
 	saveOnu: callSaveOnu,
 	deleteOnu: callDeleteOnu,
 	oltAction: callOltAction,
 	fmtDbm: fmtDbm,
 	fmtBytes: fmtBytes,
+	offlineText: offlineText,
 	pill: pill,
+	upstreamPath: upstreamPath,
 	opticalFixMark: opticalFixMark,
 	confirmModal: confirmModal,
 	renderTopologySvg: renderTopologySvg

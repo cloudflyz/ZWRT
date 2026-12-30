@@ -35,7 +35,7 @@ zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动�
 | **`5.zfp-omci-PON-SerDes`** | 校验声明式 PON SerDes HAL、Zone E1 `PC 8944` `zfp-omci` IDM 通道零阻塞与光模块状态（纯以太路由自动标 `SKIP` 且验证 0 槽 `IDLE`） |
 | **`6.zfp-l2b-x2g5-mesh`** | 校验 `RTL8372N` DSA 硬件桥卸载或 `zx279133-ge` + `zfp-l2b` / `zfp-l2b-epon` / `zfp-l2b-wifi` 二层桥接状态，以及 `ZX279201` `zfp-x2g5` / `fttr0` 通路 |
 | **`7.zfp-sqm-split-ELFs`** | 校验 `zfp-sqm`（`PC 10800`）无损热切换、USCH 遥测、6 个核心独立 ELF 完整性，并强制断言 `/dev/zx279133-seddr` 已彻底下线不存在 |
-| **`8.zfp-tun-Prism`** | 校验 `ZX279133` `zfp-tun`（`PC 11800`）双栈 Fake-IP 位树与 `kmod-npu-tun` 协同状态（**注：`ZX279132` 按设计省略 `zfp-tun` 硬件位树，此处显示 `SKIP` 属预期正常表现**） |
+| **`8.zfp-tun-Prism`** | 校验 `zfp-tun`（`PC 11800`）双栈 Fake-IP 位树与 `kmod-npu-tun` 协同状态（`ZX279133` 与 `ZX279132` 判定方式相同） |
 | **`9.zfp-usb-BTTL-SEC`** | 校验设备树 xHCI 门控 `zfp-usb`（`PC 11136..11163`）与 `/dev/zx279133-sec`、`/proc/crypto` BTTL SEC 硬件加解密引擎健康状态 |
 
 ---
@@ -55,7 +55,37 @@ zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动�
 
 ---
 
-## 三、提交 Issue 必附一键采集命令与隐私脱敏红线
+## 三、LuCI / rpcd 运行态故障：`RPCError ... luci/getFeatures ... -32000: Object not found`
+
+页面出现 `RPC call to luci/getFeatures failed with error -32000: Object not found`，通常不是 LuCI 前端或主题损坏，而是后端 `rpcd` 没有向 `ubus` 注册 `luci` 对象，或 `rpcd` 已退出并陷入 procd crash loop。按以下顺序检查：
+
+```bash
+ps w | grep '[r]pcd'                 # 应只有一条由 procd 托管的 /sbin/rpcd 实例
+ubus list | grep '^luci'             # 应包含 luci、luci-rpc 及已安装插件对象
+logread | grep -E 'procd.*rpcd|rpcd' | tail -n 50
+ubus call luci getFeatures           # 正常返回 features JSON
+```
+
+若 `ps` 中出现多个 `/sbin/rpcd`，先清理手动启动的实例，再由 procd 重启托管实例：
+
+```bash
+/etc/init.d/rpcd stop
+killall rpcd 2>/dev/null             # 清理残留的手动实例
+/etc/init.d/rpcd start
+sleep 1
+ps w | grep '[r]pcd'
+ubus call luci getFeatures
+```
+
+说明：
+
+- `rpcd` 只支持 `-s <socket>` 和 `-t <timeout>` 参数；不要用 `/sbin/rpcd -f -l 7` 等方式“调试启动”，它不会进入前台调试模式，而且会在 procd 托管实例之外再启动一个 `rpcd`。
+- 多个 `rpcd` 同时注册同名 ubus 对象时，日志会出现 `Unable to register ubus object luci: Invalid argument`（`ubusd` 拒绝重复 object path，返回 `UBUS_STATUS_INVALID_ARGUMENT`）。这是多实例的后果，不要误判为 `/usr/share/rpcd/ucode/luci` 或 `rpcd-mod-luci` 文件损坏。
+- 如果恢复单实例后仍反复出现 `Instance rpcd::instance1 ... in a crash loop`，请保留 `logread -e rpcd` 完整日志并提交 Issue。
+
+---
+
+## 四、提交 Issue 必附一键采集命令与隐私脱敏红线
 
 提交 Issue 时请清晰写明 **机型名称、固件 Revision、网络拓扑（如 XG-PON 路由拨号或纯桥接、是否开启 SQM / Prism / Wi-Fi）与稳定复现步骤**，并在故障复现现场执行以下一键采集命令：
 
@@ -78,3 +108,13 @@ dmesg | grep -Ei 'zx27913|npu|ppu|pon|woe|fnoffload|fttr|warn|bug|oops|panic' | 
 
 > [!CAUTION]
 > **隐私脱敏提醒**：公开发帖前请务必检查并打码您的 **光猫 SN、LOID / Password、PPPoE 宽带账号密码、公网 IPv4/IPv6 地址及设备真实 MAC 后三段**。`zte-onu-diag snapshot` 仅打印现场文本快照（**不自动脱敏**），请先自行脱敏后再粘贴；**严禁在公开 Issue 中上传未脱敏的 `parameter tags` 或整机编程器固件备份**。
+
+---
+
+## 五、多 WAN 切换时核对 SQM 自动调速
+
+将驱动与 `sqm-npu-autorate` 一起升级。在测试网络上固定负载和整形上限，让两条 WAN 先积累不同的字节总数。分别记录主线、切到备线、切回主线三个阶段，空载和带载各测一次。完整自检可能重载 SQM，请与切换测试分开执行。
+
+1. 用 `zte-wan-ports --status` 和 `sqm-npu-ctl status` 核对活动端口与整形配置。存在上行端口整形时，只采集已整形的 WAN。只改默认路由未必会改变计数来源。分别核对 PON 拨号和以太网 WAN 路由。
+2. 每秒记录时间与 `/var/run/sqm-npu-autorate.state`，每个阶段至少保留多个完整采样。计数来源变化后，自动调速会丢弃跨端口的差值。等待 100 ms 遥测缓存过期并检查后续样本。`ach_kbps` 表示实测上下行速率之和，应与当前负载一致。`ul_kbps` 和 `dl_kbps` 是整形速率，不应因未整形备线的队列积压而下降。
+3. 切换上行计数端口或重新绑定参与计数的 USB 网卡时，探测程序重新学习基准 RTT。仅 LAN 计数来源变化时保留基准。只配置单向整形时，仍显示两侧队深，只有已整形方向的积压参与调速。旧驱动不报告端口来源，无法提供完整的切换保护。

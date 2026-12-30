@@ -17,6 +17,10 @@
 #include <unistd.h>
 
 #include "zte_fttrd.h"
+#include "ux3326_read.h"
+
+/* stock UX3326.ko: from the release of the reset to the first access */
+#define UX3326_RESET_HIGH_MS	10U
 
 static void msleep(unsigned int ms)
 {
@@ -255,7 +259,7 @@ static int ux3326_find_i2c_bus(void)
 }
 
 /*
- * Pulse ZX279201 GPIO 6 low 11ms -> high 2ms via kernel-masked /dev/peripheral
+ * Pulse ZX279201 GPIO 6 low 11ms -> high 10ms via kernel-masked /dev/peripheral
  * regmap_update_bits (fixes R16-BUG-03 on Linux 7.3.8 without CONFIG_GPIO_SYSFS).
  */
 static bool ux3326_read_dt_str(const char *path, char *buf, size_t len)
@@ -330,20 +334,9 @@ static void ux3326_hw_reset(struct fttr_ctx *ctx)
 		msleep(11);
 		(void)zx201_reg_write(ctx, ZX201_REG_GPIO_OUT,
 				      ZX201_UX3326_RST_N_BIT);
-		msleep(2);
+		msleep(UX3326_RESET_HIGH_MS);
 		return;
 	}
-}
-
-static int ux3326_i2c_read_reg(int fd, uint8_t reg, uint8_t *val)
-{
-	struct i2c_msg msgs[2] = {
-		{ .addr = UX3326_I2C_ADDR, .flags = 0, .len = 1, .buf = &reg },
-		{ .addr = UX3326_I2C_ADDR, .flags = I2C_M_RD, .len = 1, .buf = val },
-	};
-	struct i2c_rdwr_ioctl_data data = { .msgs = msgs, .nmsgs = 2 };
-
-	return ioctl(fd, I2C_RDWR, &data) < 0 ? -errno : 0;
 }
 
 static int ux3326_i2c_write_reg(int fd, uint8_t reg, uint8_t val)
@@ -357,6 +350,15 @@ static int ux3326_i2c_write_reg(int fd, uint8_t reg, uint8_t val)
 	return ioctl(fd, I2C_RDWR, &data) < 0 ? -errno : 0;
 }
 
+/*
+ * Copies of the calibration found in the OEM partitions are cached here, so a
+ * restart does not mount them again. Private to root: a cache in /tmp could be
+ * planted by any local user before zte-fttrd starts, and only CRC is checked.
+ */
+#ifndef UX3326_CAL_DIR
+#define UX3326_CAL_DIR		"/var/run/zte-fttrd"
+#endif
+
 /* Factory calibration file of each BOSA: size includes the trailing CRC32 LE */
 struct ux3326_cal_desc {
 	const char *tag;
@@ -368,7 +370,7 @@ struct ux3326_cal_desc {
 };
 
 static const char * const ux3326_local_cands[] = {
-	"/tmp/bob_ux3326.bin",
+	UX3326_CAL_DIR "/bob_ux3326.bin",
 	"/etc/zte/bob_ux3326.bin",
 	"/lib/firmware/zte/bob_ux3326.bin",
 	"/tagparam/bob_ux3326.bin",
@@ -392,7 +394,7 @@ static const char * const ux3326_rel_names[] = {
  * are generic tables without a valid CRC and are never used here.
  */
 static const char * const ux3326s_local_cands[] = {
-	"/tmp/bob_ux3326s.bin",
+	UX3326_CAL_DIR "/bob_ux3326s.bin",
 	"/etc/zte/bob_ux3326s.bin",
 	"/lib/firmware/zte/bob_ux3326s.bin",
 	"/tagparam/bob_ux3326s.bin",
@@ -410,8 +412,8 @@ static const char * const ux3326s_rel_names[] = {
 static const struct ux3326_cal_desc ux3326_cal = {
 	.tag = "ux3326",
 	.size = UX3326_CAL_SIZE,
-	.cache = "/tmp/bob_ux3326.bin",
-	.cache_tmp = "/tmp/bob_ux3326.bin.tmp",
+	.cache = UX3326_CAL_DIR "/bob_ux3326.bin",
+	.cache_tmp = UX3326_CAL_DIR "/bob_ux3326.bin.tmp",
 	.local_cands = ux3326_local_cands,
 	.rel_names = ux3326_rel_names,
 };
@@ -419,8 +421,8 @@ static const struct ux3326_cal_desc ux3326_cal = {
 static const struct ux3326_cal_desc ux3326s_cal = {
 	.tag = "ux3326s",
 	.size = UX3326S_CAL_SIZE,
-	.cache = "/tmp/bob_ux3326s.bin",
-	.cache_tmp = "/tmp/bob_ux3326s.bin.tmp",
+	.cache = UX3326_CAL_DIR "/bob_ux3326s.bin",
+	.cache_tmp = UX3326_CAL_DIR "/bob_ux3326s.bin.tmp",
 	.local_cands = ux3326s_local_cands,
 	.rel_names = ux3326s_rel_names,
 };
@@ -441,11 +443,31 @@ const char *ux3326_cal_file_name(const struct ux3326_ctx *b)
 	return slash ? slash + 1 : name;
 }
 
+/* The cache directory exists, is a real directory of ours and closed to others */
+static bool ux3326_cal_dir_ok(void)
+{
+	struct stat st;
+
+	if (mkdir(UX3326_CAL_DIR, 0700) != 0 && errno != EEXIST)
+		return false;
+	if (lstat(UX3326_CAL_DIR, &st) != 0 || !S_ISDIR(st.st_mode) ||
+	    st.st_uid != geteuid())
+		return false;
+	if ((st.st_mode & 077) != 0 && chmod(UX3326_CAL_DIR, 0700) != 0)
+		return false;
+	return true;
+}
+
 static void ux3326_cache_cal_tmp(const struct ux3326_ctx *b,
 				 const struct ux3326_cal_desc *d)
 {
-	int cfd = open(d->cache_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	int cfd;
 
+	if (!ux3326_cal_dir_ok())
+		return;
+	(void)unlink(d->cache_tmp);
+	cfd = open(d->cache_tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+		   0600);
 	if (cfd < 0)
 		return;
 	if (write(cfd, b->cal_buf, d->size) == (ssize_t)d->size) {
@@ -457,10 +479,30 @@ static void ux3326_cache_cal_tmp(const struct ux3326_ctx *b,
 	(void)unlink(d->cache_tmp);
 }
 
+/*
+ * A regular file only (O_NONBLOCK: a FIFO must not hang the daemon). The own
+ * cache must also be no link, owned by us and writable by nobody else.
+ */
+static int ux3326_open_cal(const char *path, bool own_cache)
+{
+	struct stat st;
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC |
+			    (own_cache ? O_NOFOLLOW : 0));
+
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    (own_cache && (st.st_uid != geteuid() || (st.st_mode & 022) != 0))) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
 static bool ux3326_try_read_blob(const char *path, struct ux3326_ctx *b, bool cache_tmp,
 				 const struct ux3326_cal_desc *d)
 {
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	int fd = ux3326_open_cal(path, strcmp(path, d->cache) == 0);
 
 	if (fd < 0)
 		return false;
@@ -623,7 +665,8 @@ static int ux3326_load_cal_file(struct ux3326_ctx *b)
 		if (stat(blk_dev, &sb) != 0)
 			(void)mknod(blk_dev, S_IFBLK | 0600, makedev(31, (unsigned int)idx));
 		snprintf(mtd_src, sizeof(mtd_src), "mtd:%s", mtd_parts[p]);
-		snprintf(mnt_dir, sizeof(mnt_dir), "/tmp/.zte-fttr-cal-%d", (int)getpid());
+		snprintf(mnt_dir, sizeof(mnt_dir), "%s/cal-mnt-%d",
+			 ux3326_cal_dir_ok() ? UX3326_CAL_DIR : "/tmp", (int)getpid());
 		if (mkdir(mnt_dir, 0700) != 0)
 			continue;
 
@@ -680,20 +723,6 @@ static double ux3326_read_le_double(const uint8_t *p)
 	return v;
 }
 
-static int ux3326_read_be16(int fd, uint8_t reg_hi, uint16_t *out)
-{
-	uint8_t hi = 0, lo = 0;
-	int rc = ux3326_i2c_read_reg(fd, reg_hi, &hi);
-
-	if (rc != 0)
-		return rc;
-	rc = ux3326_i2c_read_reg(fd, (uint8_t)(reg_hi + 1U), &lo);
-	if (rc != 0)
-		return rc;
-	*out = ((uint16_t)hi << 8) | (uint16_t)lo;
-	return 0;
-}
-
 /*
  * Decode UX3326 live DDM ADC registers (0x2e..0x35, big-endian uint16) using
  * the 12 IEEE-754 LE calibration doubles at bob_ux3326.bin +0x4d8..0x537
@@ -702,17 +731,19 @@ static int ux3326_read_be16(int fd, uint8_t reg_hi, uint16_t *out)
  *   0x30..0x31 vcc  : (raw * volt_slope + volt_off) / 10000.0   (V)
  *   0x32..0x33 bias : (raw * bias_slope + bias_off) / 500.0     (mA)
  *   0x34..0x35 txp  : (raw * txp_slope  + txp_off)  [0.1 uW] -> dBm
+ * Returns whether temp_c is a reading of this call that can be trusted.
  */
-static void ux3326_sample_ddm(struct ux3326_ctx *b)
+static bool ux3326_sample_ddm(struct ux3326_ctx *b)
 {
 	double bias_slope = 1.278, bias_off = 0.0;
 	double temp_slope = 1.906392536, temp_off = -28981.266;
 	double volt_slope = 0.917, volt_off = 168.0;
 	double txp_slope = 5.591, txp_off = 0.0;
 	uint16_t raw_t = 0, raw_v = 0, raw_b = 0, raw_p = 0;
+	bool temp_ok = false;
 
 	if (b->i2c_fd < 0)
-		return;
+		return false;
 
 	if (b->cal_loaded) {
 		bias_slope = ux3326_read_le_double(&b->cal_buf[0x4d8]);
@@ -725,8 +756,12 @@ static void ux3326_sample_ddm(struct ux3326_ctx *b)
 		txp_off    = ux3326_read_le_double(&b->cal_buf[0x510]);
 	}
 
-	if (ux3326_read_be16(b->i2c_fd, 0x2eU, &raw_t) == 0)
+	if (ux3326_read_be16(b->i2c_fd, 0x2eU, &raw_t) == 0) {
 		b->temp_c = ((double)raw_t * temp_slope + temp_off) / 256.0;
+		/* No measurement, or outside the 16 bits stock keeps (also NaN) */
+		temp_ok = raw_t != 0U && raw_t != 0xffffU &&
+			  b->temp_c > -128.0 && b->temp_c < 128.0;
+	}
 	if (ux3326_read_be16(b->i2c_fd, 0x30U, &raw_v) == 0) {
 		double v = ((double)raw_v * volt_slope + volt_off) / 10000.0;
 		b->vcc_v = v > 0.0 ? v : 0.0;
@@ -744,18 +779,147 @@ static void ux3326_sample_ddm(struct ux3326_ctx *b)
 		else
 			b->tx_power_dbm = ux3326_raw01uw_to_dbm((uint16_t)(p01uw + 0.5));
 	}
+	return temp_ok;
+}
+
+/*
+ * Temperature compensation, as stock cspd DownOptBobTimerHander does it: one
+ * 84-entry table of LE16 words per value, a new entry every 2 C, written as
+ * value >> 2 and value & 3. The enable flags are bytes of the same file.
+ */
+#define UX3326_LUT_LEN		84U
+#define UX3326_LUT_PERIOD_MS	5000
+
+static const struct ux3326_lut {
+	const char *name;
+	uint16_t off;
+	uint16_t flag;
+	uint8_t reg;		/* and the one after it */
+	uint8_t max_eighths;	/* highest entry, in 1/8 of the static value */
+} ux3326_luts[] = {
+	/* Per-unit files go up to 1.48 (modulation) and 1.11 (APD) */
+	{ "bias",	0x038U, 0x538U, 0x04U, 13U },
+	{ "modulation",	0x0e0U, 0x539U, 0x06U, 13U },
+	{ "APD",	0x188U, 0x53bU, 0x1eU, 10U },
+	{ "APC",	0x230U, 0x53aU, 0x08U, 10U },
+};
+#define UX3326_LUTS	(sizeof(ux3326_luts) / sizeof(ux3326_luts[0]))
+
+static unsigned int ux3326_lut_entry(const struct ux3326_ctx *b,
+				     const struct ux3326_lut *l, unsigned int idx)
+{
+	const uint8_t *p = &b->cal_buf[l->off + 2U * idx];
+
+	return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
+}
+
+/*
+ * Not in stock: a table is used only if every entry stays between half the
+ * factory's static value and max_eighths of it, without jumps. Otherwise the
+ * static value stays, so a bad entry cannot drive the laser or the APD.
+ */
+static bool ux3326_lut_ok(const struct ux3326_ctx *b, const struct ux3326_lut *l)
+{
+	const unsigned int fixed = ((unsigned int)b->cal_buf[l->reg] << 2) |
+				   (b->cal_buf[l->reg + 1U] & 3U);
+	unsigned int prev = 0;
+
+	for (unsigned int i = 0; i < UX3326_LUT_LEN; i++) {
+		const unsigned int v = ux3326_lut_entry(b, l, i);
+		const unsigned int step = v > prev ? v - prev : prev - v;
+
+		if (!v || v > 0x3ffU || v * 2U < fixed || v * 8U > fixed * l->max_eighths ||
+		    (i && step * 8U > fixed))
+			return false;
+		prev = v;
+	}
+	return true;
+}
+
+/* Which tables are used, decided once per calibration file */
+static void ux3326_lut_setup(struct ux3326_ctx *b)
+{
+	b->lut_mask = 0;
+	b->lut_ms = 0;
+	b->lut_logged = false;
+	if (!b->cal_loaded || b->chip != FTTR_BOB_UX3326)
+		return;
+	for (unsigned int i = 0; i < UX3326_LUTS; i++) {
+		if (!b->cal_buf[ux3326_luts[i].flag])
+			continue;
+		if (ux3326_lut_ok(b, &ux3326_luts[i]))
+			b->lut_mask |= (uint8_t)(1U << i);
+		else
+			fprintf(stderr, "zte-fttrd: ux3326 %s table is out of range, not used: the value stays fixed\n",
+				ux3326_luts[i].name);
+	}
+}
+
+/* Registers the temperature tables write: they differ from the static block */
+static bool ux3326_lut_reg(const struct ux3326_ctx *b, uint8_t reg)
+{
+	for (unsigned int i = 0; i < UX3326_LUTS; i++) {
+		if ((b->lut_mask & (1U << i)) &&
+		    (reg == ux3326_luts[i].reg || reg == ux3326_luts[i].reg + 1U))
+			return true;
+	}
+	return false;
+}
+
+/* Stock sub_2C400; temp is cut to whole degrees before, as there */
+static int ux3326_lut_index(int temp)
+{
+	if (temp < -38)
+		return 0;
+	if (temp > 126)
+		return (int)UX3326_LUT_LEN - 1;
+	return ((temp + 38) >> 1) + 1;
+}
+
+static void ux3326_lut_apply(struct ux3326_ctx *b)
+{
+	const int64_t now = fttr_mono_ms();
+	const int idx = ux3326_lut_index((int)b->temp_c);
+
+	/* last_lut_idx is -1 after the static block was written: at once */
+	if (idx == b->last_lut_idx ||
+	    (b->last_lut_idx >= 0 && now - b->lut_ms < UX3326_LUT_PERIOD_MS))
+		return;
+	b->lut_ms = now;
+	for (unsigned int i = 0; i < UX3326_LUTS; i++) {
+		const struct ux3326_lut *l = &ux3326_luts[i];
+		unsigned int v;
+
+		if (!(b->lut_mask & (1U << i)))
+			continue;
+		v = ux3326_lut_entry(b, l, (unsigned int)idx);
+		if (ux3326_i2c_write_reg(b->i2c_fd, l->reg, (uint8_t)(v >> 2)) < 0 ||
+		    ux3326_i2c_write_reg(b->i2c_fd, (uint8_t)(l->reg + 1U), (uint8_t)(v & 3U)) < 0) {
+			b->last_lut_idx = -1;	/* all of it again next time */
+			return;
+		}
+	}
+	b->last_lut_idx = idx;
+	if (!b->lut_logged) {
+		b->lut_logged = true;
+		fprintf(stderr, "zte-fttrd: ux3326 temperature compensation on (%.0f C, entry %d)\n",
+			b->temp_c, idx);
+	}
 }
 
 /*
  * Verify the complete 40-byte UX3326 init block (0x00..0x27, including
- * reg 0x08 laser/APC control written by UX3326.ko:init_UX3326).
+ * reg 0x08 laser/APC control written by UX3326.ko:init_UX3326), without the
+ * registers temperature compensation has changed since.
  */
-static bool ux3326_init_block_matches(int fd, const uint8_t cal[UX3326_CAL_SIZE])
+static bool ux3326_init_block_matches(const struct ux3326_ctx *b, bool all)
 {
 	for (uint8_t r = 0x00U; r < 0x28U; r++) {
 		uint8_t cur = 0;
 
-		if (ux3326_i2c_read_reg(fd, r, &cur) != 0 || cur != cal[r])
+		if (!all && ux3326_lut_reg(b, r))
+			continue;
+		if (ux3326_i2c_read_reg(b->i2c_fd, r, &cur) != 0 || cur != b->cal_buf[r])
 			return false;
 	}
 	return true;
@@ -763,11 +927,19 @@ static bool ux3326_init_block_matches(int fd, const uint8_t cal[UX3326_CAL_SIZE]
 
 static int ux3326_program_static_init(struct ux3326_ctx *b)
 {
-	/* Write initial 40-byte register block (+0x000..0x027) at 1ms/byte */
-	for (uint8_t r = 0; r < 0x28U; r++) {
-		if (ux3326_i2c_write_reg(b->i2c_fd, r, b->cal_buf[r]) < 0)
-			return -EIO;
-		msleep(1);
+	/* Write initial 40-byte register block (+0x000..0x027) at 1ms/byte,
+	 * and once more if it does not read back
+	 */
+	for (int n = 0; n < 2; n++) {
+		for (uint8_t r = 0; r < 0x28U; r++) {
+			if (ux3326_i2c_write_reg(b->i2c_fd, r, b->cal_buf[r]) < 0)
+				return -EIO;
+			msleep(1);
+		}
+		if (ux3326_init_block_matches(b, true))
+			break;
+		fprintf(stderr, "zte-fttrd: ux3326 registers did not read back as written%s\n",
+			n ? "" : ", writing them again");
 	}
 	b->last_lut_idx = -1;
 	b->calibrated = true;
@@ -837,7 +1009,7 @@ int ux3326_diag(void)
 				}
 				printf("\n");
 			}
-			ux3326_sample_ddm(&b);
+			(void)ux3326_sample_ddm(&b);
 			printf("  ddm         = temp=%.2f C vcc=%.3f V bias=%.2f mA tx=%.2f dBm\n",
 			       b.temp_c, b.vcc_v, b.bias_ma, b.tx_power_dbm);
 			close(b.i2c_fd);
@@ -869,6 +1041,7 @@ int ux3326_init(struct fttr_ctx *ctx)
 	}
 
 	(void)ux3326_load_cal_file(b);
+	ux3326_lut_setup(b);
 	if (b->chip == FTTR_BOB_UX3326S) {
 		snprintf(devpath, sizeof(devpath), "/dev/i2c-%d", b->i2c_bus);
 		return ux3326s_init(ctx, devpath);
@@ -886,7 +1059,7 @@ int ux3326_init(struct fttr_ctx *ctx)
 		    !(gpio_cur & ZX201_UX3326_RST_N_BIT)) {
 			(void)zx201_reg_write(ctx, ZX201_REG_GPIO_OUT,
 					      ZX201_UX3326_RST_N_BIT);
-			msleep(5);
+			msleep(UX3326_RESET_HIGH_MS);
 		}
 	}
 
@@ -894,7 +1067,7 @@ int ux3326_init(struct fttr_ctx *ctx)
 	b->i2c_fd = open(devpath, O_RDWR | O_CLOEXEC);
 	if (b->i2c_fd >= 0 && b->cal_loaded &&
 	    ux3326_i2c_read_reg(b->i2c_fd, 0x00, &id0) == 0 && id0 != 0xff) {
-		if (ux3326_init_block_matches(b->i2c_fd, b->cal_buf)) {
+		if (ux3326_init_block_matches(b, false)) {
 			b->calibrated = true;
 			ux3326_poll_ddm_and_lut(ctx);
 			fprintf(stderr, "zte-fttrd: ux3326 already calibrated on %s (crc32=0x%08x)\n",
@@ -942,6 +1115,7 @@ int ux3326_init(struct fttr_ctx *ctx)
 void ux3326_poll_ddm_and_lut(struct fttr_ctx *ctx)
 {
 	struct ux3326_ctx *b = &ctx->bosa;
+	bool temp_ok;
 
 	if (b->chip == FTTR_BOB_UX3326S) {
 		ux3326s_poll(ctx);
@@ -950,17 +1124,21 @@ void ux3326_poll_ddm_and_lut(struct fttr_ctx *ctx)
 	if (b->i2c_fd < 0)
 		return;
 
-	ux3326_sample_ddm(b);
+	temp_ok = ux3326_sample_ddm(b);
 
 	/* Periodic lightweight static sentinel check to self-heal brown-out POR */
 	if (b->calibrated && b->cal_loaded && ((++b->poll_seq & 0x0fU) == 0U)) {
 		uint8_t s2 = 0, s8 = 0;
 		if ((ux3326_i2c_read_reg(b->i2c_fd, 0x02, &s2) == 0 &&
 		     s2 != b->cal_buf[0x02] && s2 != 0xffU) ||
-		    (ux3326_i2c_read_reg(b->i2c_fd, 0x08, &s8) == 0 &&
+		    (!ux3326_lut_reg(b, 0x08) &&
+		     ux3326_i2c_read_reg(b->i2c_fd, 0x08, &s8) == 0 &&
 		     s8 != b->cal_buf[0x08] && s8 != 0xffU))
 			(void)ux3326_program_static_init(b);
 	}
+
+	if (temp_ok && b->calibrated && b->cal_loaded && b->lut_mask)
+		ux3326_lut_apply(b);
 }
 
 double ux3326_sample_burst_rssi_dbm(struct fttr_ctx *ctx)

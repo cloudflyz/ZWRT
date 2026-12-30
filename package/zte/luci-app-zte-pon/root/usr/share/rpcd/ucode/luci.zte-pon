@@ -176,7 +176,7 @@ function get_capabilities() {
 	const chip = read_calib_chip();
 	let sym10g = !!(dt_dir && stat(`${dt_dir}/zte,symmetric-10g-bosa`));
 	if (!sym10g && length(chip)) {
-		if (substr(chip, 0, 7) == 'GN28L98' || substr(chip, 0, 7) == 'HN28L99' || substr(chip, 0, 6) == 'UX3362')
+		if (substr(chip, 0, 7) == 'GN28L96' || substr(chip, 0, 7) == 'GN28L98' || substr(chip, 0, 7) == 'HN28L99' || substr(chip, 0, 6) == 'UX3362')
 			sym10g = true;
 	}
 
@@ -903,6 +903,7 @@ function build_hw_regs() {
 	const omci_tx = c.get('pon', 'main', 'omci_tx_mode') || '5';
 	const omci_ik = c.get('pon', 'main', 'omci_ik_mode') || '1';
 	const mcast_gem = c.get('pon', 'main', 'mcast_gem') || 'auto';
+	const mgmt_vlan = c.get('pon', 'main', 'mgmt_vlan') || 'auto';
 	const sdt_wan = read_trim(NPU_SDT_PARAM) || 'n/a';
 	const enh_dis = c.get('pon', 'main', 'disable_enhanced_security') || c.get('pon', 'omci', 'disable_enhanced_security') || '0';
 	const enh_mode = c.get('pon', 'main', 'enh_sec_mode') || c.get('pon', 'omci', 'enh_sec_mode') || 'auto';
@@ -912,6 +913,7 @@ function build_hw_regs() {
 	push(lines, `omci_tx_mode : ${omci_tx}`);
 	push(lines, `omci_ik_mode : ${omci_ik}`);
 	push(lines, `mcast_gem    : ${mcast_gem}`);
+	push(lines, `mgmt_vlan    : ${mgmt_vlan}`);
 	push(lines, `pon_sdt_wan  : ${sdt_wan}`);
 	push(lines, `enh_sec_dis  : ${enh_dis}`);
 	push(lines, `enh_sec_mode : ${enh_mode}`);
@@ -1028,15 +1030,16 @@ const methods = {
 		}
 	},
 
+	/* --redact: the page is there to be shared, the LOID password is not */
 	capture_omci: {
 		call: function() {
-			return run_read_cmd(`${PONCTL} omci-dump`);
+			return run_read_cmd(`${PONCTL} omci-dump --redact`);
 		}
 	},
 
 	capture_omci_json: {
 		call: function() {
-			return run_read_cmd(`${PONCTL} omci-dump --json`);
+			return run_read_cmd(`${PONCTL} omci-dump --json --redact`);
 		}
 	},
 

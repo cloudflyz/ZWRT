@@ -74,6 +74,63 @@ static size_t collect_dnsmasq_confdirs(char dirs[][256], size_t cap)
 	return n;
 }
 
+/* Set by the init script's shutdown hook; an old mark is not a shutdown. */
+static bool system_is_shutting_down(void)
+{
+	char rel[384];
+	struct stat st;
+
+	if (stat(zc_rel_path(SQM_SHUTDOWN_PATH, rel, sizeof(rel)), &st) != 0)
+		return false;
+	time_t age = time(NULL) - st.st_mtime;
+	return age > -SQM_SHUTDOWN_MAX_S && age < SQM_SHUTDOWN_MAX_S;
+}
+
+/*
+ * Wait for the command for a limited time only: the caller holds the SQM lock.
+ * The child gets none of our descriptors, because the procd lock of the init
+ * script (fd 1000) would stay held for as long as the command hangs. A late
+ * command is left running: killing a restart would leave the service stopped.
+ */
+static int run_detached_wait(char *const argv[], unsigned int timeout_s)
+{
+	pid_t pid = fork();
+
+	if (pid < 0)
+		return -errno;
+	if (pid == 0) {
+		long maxfd = sysconf(_SC_OPEN_MAX);
+		int nullfd = open("/dev/null", O_RDWR);
+
+		(void)setsid();
+		if (nullfd >= 0) {
+			(void)dup2(nullfd, STDIN_FILENO);
+			(void)dup2(nullfd, STDOUT_FILENO);
+			(void)dup2(nullfd, STDERR_FILENO);
+		}
+		if (maxfd < 1024 || maxfd > 65536)
+			maxfd = 65536;
+		for (int fd = 3; fd < maxfd; fd++)
+			(void)close(fd);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+
+	for (unsigned int i = 0; ; i++) {
+		const struct timespec ts = { .tv_nsec = 100000000L };
+		int st = 0;
+		pid_t wr = waitpid(pid, &st, WNOHANG);
+
+		if (wr == pid)
+			return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -EIO;
+		if (wr < 0 && errno != EINTR)
+			return -errno;
+		if (i >= timeout_s * 10U)
+			return -ETIMEDOUT;
+		(void)nanosleep(&ts, NULL);
+	}
+}
+
 static void restart_dnsmasq_if_live(void)
 {
 	if (!zc_root_prefix()[0] && access("/etc/init.d/dnsmasq", X_OK) == 0) {
@@ -82,10 +139,12 @@ static void restart_dnsmasq_if_live(void)
 		 * nftset= rules; a restart is required only when files changed.
 		 */
 		char *av[] = { "/etc/init.d/dnsmasq", "restart", NULL };
-		struct zc_buf dummy;
-		zc_buf_init(&dummy, 128);
-		(void)zc_exec_capture(av, &dummy);
-		zc_buf_free(&dummy);
+
+		if (system_is_shutting_down())
+			return;
+		if (run_detached_wait(av, DNSMASQ_RESTART_WAIT_S) == -ETIMEDOUT)
+			fprintf(stderr, "sqm-npu-ctl: dnsmasq restart still running after %u s, not waiting\n",
+				DNSMASQ_RESTART_WAIT_S);
 	}
 }
 
@@ -744,6 +803,50 @@ static void reapply_saved_host_limits(const struct zc_uci_doc *doc)
 	}
 }
 
+/*
+ * SQM is off: put back the MAC guard for the rules that block a whole device.
+ * The kernel honours mac-policy while nf_sqm is disabled, too.
+ */
+static int reapply_saved_mac_blocks(const struct zc_uci_doc *doc)
+{
+	struct parsed_mac_pol pols[ZTE_NPU_SQM_MAX_MPOL_BATCH];
+	char rel[384];
+	struct tm lt;
+	int rc = 0;
+
+	(void)local_tz_offset_minutes(&lt);
+	size_t npol = collect_uci_mac_policies(doc, lt.tm_wday,
+					       lt.tm_hour * 60 + lt.tm_min,
+					       pols, ZTE_NPU_SQM_MAX_MPOL_BATCH);
+	npol = keep_device_block_policies(pols, npol);
+	if (npol == 0U)
+		return 0;
+
+	if (zc_root_prefix()[0] || access("/usr/sbin/nft", X_OK) == 0) {
+		char *nav[] = { "/usr/sbin/nft", "-f", "-", NULL };
+		struct zc_buf nb;
+
+		zc_buf_init(&nb, 4096);
+		build_nft_table(doc, NULL, false, NULL, 0, NULL, 0, NULL, 0,
+				NULL, 0, &nb);
+		rc = nb.oom ? -ENOMEM : zc_exec_pipe_stdin(nav, nb.data, nb.len);
+		zc_buf_free(&nb);
+	}
+	/* Fills the sets and the kernel rules */
+	if (rc < 0 || sync_mac_policy_runtime(doc, true) != 0) {
+		fprintf(stderr, "sqm-npu-ctl: applying the MAC block rules failed\n");
+		return 1;
+	}
+
+	/* The guard daemon follows the time windows and new addresses */
+	FILE *gf = fopen(zc_rel_path(MAC_GUARD_FLAG_PATH, rel, sizeof(rel)), "w");
+	if (gf) {
+		fprintf(gf, "%zu\n", npol);
+		fclose(gf);
+	}
+	return 0;
+}
+
 static uint32_t file_crc32_and_len(const char *abs_path, uint64_t *len_out)
 {
 	char rel[384];
@@ -1105,12 +1208,61 @@ static int cmd_stop_policy(void)
 	return 0;
 }
 
+/*
+ * The kernel refuses a scheduler whose registers no longer hold what it wrote
+ * (-ESTALE), and every later write to it (-EUCLEAN) until it is cleared.
+ */
+static int set_sched_retry(const struct zte_npu_qos_op_req *req)
+{
+	struct zte_npu_qos_op_req op = *req;
+	int rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+
+	if (rc != -ESTALE && rc != -EUCLEAN)
+		return rc;
+	fprintf(stderr, "sqm-npu-ctl: sched %s: %s, clearing it and trying again\n",
+		req->ifname, strerror(-rc));
+	memset(&op, 0, sizeof(op));
+	op.version = ZTE_NPU_CTL_VERSION;
+	op.op = ZTE_NPU_QOS_OP_CLEAR_SCHED;
+	memcpy(op.ifname, req->ifname, sizeof(op.ifname));
+	(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+	op = *req;
+	return zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+}
+
+/*
+ * cmd_stop_policy() leaves the shapers alone while the SQM flags are off. An
+ * apply that fails before it sets the flags has to take back what it staged.
+ */
+static void clear_staged_qos(const char *ifn, uint32_t first_queue)
+{
+	struct zte_npu_qos_op_req op;
+
+	for (uint32_t q = first_queue; q <= 9U; q++) {
+		memset(&op, 0, sizeof(op));
+		op.version = ZTE_NPU_CTL_VERSION;
+		op.op = (q <= 8U) ? ZTE_NPU_QOS_OP_CLEAR_SHAPER :
+				    ZTE_NPU_QOS_OP_CLEAR_SCHED;
+		op.queue = (q <= 8U) ? (uint8_t)q : 0U;
+		snprintf(op.ifname, sizeof(op.ifname), "%.15s", ifn);
+		(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+	}
+}
+
+/* The runtime MAC policer / nft sync is the last step of apply.  It is
+ * deliberately non-fatal for a normal apply (a missing nft set must not
+ * turn the whole device into pass-through), but a rollback has to know
+ * about it: reporting success when UCI was restored and the NPU rules
+ * were not would leave an invisible half-applied state. */
+static bool g_last_apply_sync_failed;
+
 static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 {
 	struct zc_uci_doc doc;
 	int err = 0;
 	char fp_str[128] = "";
 
+	g_last_apply_sync_failed = false;
 	if (write_stamp || allow_dedup)
 		compute_apply_fingerprint(fp_str, sizeof(fp_str));
 	if (allow_dedup && fp_str[0] && check_apply_stamp_dedup(fp_str))
@@ -1125,11 +1277,14 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	sqm_sync_oaf_icons(en_oaf);
 	if (!wan || !zc_uci_get_bool(wan, "enabled", false)) {
 		(void)cmd_stop_policy();
+		err = reapply_saved_mac_blocks(&doc);
+		if (err != 0)
+			(void)cmd_stop_policy();
 		reapply_saved_host_limits(&doc);
 		zc_uci_free(&doc);
-		if (write_stamp && fp_str[0])
+		if (err == 0 && write_stamp && fp_str[0])
 			write_apply_stamp(fp_str);
-		return 0;
+		return err;
 	}
 
 	struct zte_npu_wan_ports_req wreq;
@@ -1375,7 +1530,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 				op.pipe_flags = ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK;
 				for (int q = 0; q < 8; q++)
 					op.weights[q] = weights[q];
-				rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+				rc = set_sched_retry(&op);
 				if (rc < 0) {
 					fprintf(stderr, "sqm-npu-ctl: wan sched %s failed: %s\n",
 						wan_phys, strerror(-rc));
@@ -1428,7 +1583,7 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 			op.pipe_flags = ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK;
 			for (int q = 0; q < 8; q++)
 				op.weights[q] = weights[q];
-			rc = zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+			rc = set_sched_retry(&op);
 			if (rc < 0) {
 				fprintf(stderr, "sqm-npu-ctl: lan sched %s failed: %s\n",
 					lan_ports[i], strerror(-rc));
@@ -1659,15 +1814,26 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 	/* 6. Re-apply persistent MAC host limits & MAC policers AFTER SQM activation */
 	if (err == 0) {
 		reapply_saved_host_limits(&doc);
-		if (npol > 0U)
-			(void)sync_mac_policy_collect_and_apply_policers(&doc, eff, neff);
-		else
-			(void)reconcile_orphan_mac_policers(&doc, NULL, 0);
+		if (npol > 0U) {
+			if (sync_mac_policy_collect_and_apply_policers(&doc, eff, neff) < 0) {
+				fprintf(stderr,
+					"sqm-npu-ctl: warning: MAC policer runtime sync failed\n");
+				g_last_apply_sync_failed = true;
+			}
+		} else if (reconcile_orphan_mac_policers(&doc, NULL, 0) < 0) {
+			fprintf(stderr,
+				"sqm-npu-ctl: warning: orphan MAC policer cleanup failed\n");
+			g_last_apply_sync_failed = true;
+		}
 	}
 
 	if (err != 0) {
 		/* Roll back cleanly into pass-through whenever apply fails midway */
 		(void)cmd_stop_policy();
+		if (wan_phys[0])
+			clear_staged_qos(wan_phys, 0U);
+		for (size_t i = 0; i < n_lan; i++)
+			clear_staged_qos(lan_ports[i], 8U);
 		reapply_saved_host_limits(&doc);
 		zc_buf_free(&dns_buf);
 		zc_uci_free(&doc);
@@ -1767,6 +1933,16 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 				break;
 			ar_caps_len += (size_t)n;
 		}
+		/*
+		 * Clear any stale state snapshot when (re)starting from no-args so
+		 * status cannot expose old rates before the new daemon writes.
+		 */
+		if (access(ar_path, F_OK) != 0) {
+			char rel_ar_st[384];
+
+			(void)unlink(zc_rel_path(AUTORATE_STATE_PATH, rel_ar_st,
+						 sizeof(rel_ar_st)));
+		}
 		FILE *af = fopen(ar_path, "w");
 		if (af) {
 			fprintf(af, "%s\n%s\n%u\n%u\n%s\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%u\n%s\n",
@@ -1789,7 +1965,11 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
 			fclose(af);
 		}
 	} else {
+		char rel_ar_st[384];
+
 		(void)unlink(ar_path);
+		(void)unlink(zc_rel_path(AUTORATE_STATE_PATH, rel_ar_st,
+					 sizeof(rel_ar_st)));
 	}
 
 	zc_uci_free(&doc);
@@ -1898,7 +2078,7 @@ static int cmd_set_weights(int argc, char **argv)
 				op.pipe_flags = ZTE_NPU_QOS_PIPE_F_USE_STRICT_MASK;
 			}
 			memcpy(op.weights, w, sizeof(w));
-			(void)zc_npu_ctl_call(ZTE_NPU_CTL_IOC_QOS_OP, &op, true);
+			(void)set_sched_retry(&op);
 		}
 	}
 	free(qst);
@@ -2537,11 +2717,106 @@ static bool sqm_ctl_cmd_is_mutating(const char *sub, int argc, char **argv)
 	       !strcmp(sub, "flow-limit") || !strcmp(sub, "app-limit") ||
 	       !strcmp(sub, "host-limit") || !strcmp(sub, "unlearn") ||
 	       !strcmp(sub, "whitelist-add") || !strcmp(sub, "whitelist-del") ||
-	       !strcmp(sub, "reset-stats");
+	       !strcmp(sub, "reset-stats") || !strcmp(sub, "history-rollback") ||
+	       !strcmp(sub, "alerts-ack");
+}
+
+static int cmd_history_rollback(int argc, char **argv)
+{
+	char *target = NULL, *prev = NULL;
+	size_t tlen = 0, plen = 0;
+	int rc;
+
+	if (argc != 3 || !argv[2] || !*argv[2]) {
+		fprintf(stderr, "Usage: sqm-npu-ctl history-rollback <entry-id>\n");
+		return 2;
+	}
+	if (sqm_audit_snapshot_read(argv[2], &target, &tlen) != 0) {
+		fprintf(stderr, "sqm-npu-ctl: no rollback snapshot for entry '%s'\n",
+			argv[2]);
+		return 1;
+	}
+	if (sqm_audit_config_read(&prev, &plen) != 0) {
+		fprintf(stderr, "sqm-npu-ctl: failed to read %s\n", SQM_UCI_PATH);
+		free(target);
+		return 1;
+	}
+	if (sqm_audit_config_write(target, tlen) != 0) {
+		fprintf(stderr, "sqm-npu-ctl: failed to restore configuration snapshot\n");
+		free(target);
+		free(prev);
+		return 1;
+	}
+	bool restored_prev = false;
+
+	rc = cmd_apply_policy(true, false);
+	if (rc != 0) {
+		fprintf(stderr,
+			"sqm-npu-ctl: rollback apply failed; restoring previous configuration\n");
+		if (sqm_audit_config_write(prev, plen) == 0)
+			restored_prev = true;
+		if (cmd_apply_policy(true, false) != 0 || g_last_apply_sync_failed)
+			fprintf(stderr,
+				"sqm-npu-ctl: rollback compensation could not restore the runtime state; an explicit apply is required\n");
+		rc = 1;
+	} else if (g_last_apply_sync_failed) {
+		/* UCI was restored, but the NPU/nft rules were not: never
+		 * report this as a successful rollback.  Keep the restored
+		 * configuration and ask for a re-apply instead of undoing
+		 * it into a pass-through half-state. */
+		fprintf(stderr,
+			"sqm-npu-ctl: configuration snapshot restored, but MAC policer runtime sync failed; re-apply to finish the rollback\n");
+		rc = 1;
+	}
+	/* Record the attempt (success or failure) while the control lock is
+	 * still held, so history and configuration cannot diverge.  When
+	 * compensation wrote prev back to disk, keep latest.cfg aligned with
+	 * prev instead of overwriting it with the unapplied target. */
+	(void)sqm_audit_record("history-rollback", argc, argv,
+			       prev, plen,
+			       restored_prev ? prev : target,
+			       restored_prev ? plen : tlen, rc);
+	free(target);
+	free(prev);
+	return rc;
 }
 
 int sqm_npu_ctl_main(int argc, char **argv)
 {
+	/* Strip optional trailing --session=<rpcd session id>.  The LuCI
+	 * front-end passes the session token for mutating requests; the
+	 * operator name is resolved server-side through ubus session.get so a
+	 * browser cannot claim another operator by sending --actor=.  Legacy
+	 * --actor= flags are ignored. */
+	/* Never trust an inherited actor name from the caller environment. */
+	unsetenv("SQM_NPU_ACTOR");
+
+	const char *session_arg = NULL;
+	int out_argc = (argc > 1) ? 2 : argc;
+	for (int i = 2; i < argc; i++) {
+		if (!strncmp(argv[i], "--session=", 10)) {
+			session_arg = argv[i] + 10;
+			continue;
+		}
+		if (!strncmp(argv[i], "--actor=", 8))
+			continue;
+		argv[out_argc++] = argv[i];
+	}
+	argc = out_argc;
+	if (argc >= 0)
+		argv[argc] = NULL;
+	if (session_arg && *session_arg) {
+		char who[48];
+		int rs = sqm_audit_resolve_session(session_arg, who, sizeof(who));
+
+		if (rs <= 0) {
+			fprintf(stderr, "sqm-npu-ctl: %s session\n",
+				rs < 0 ? "malformed" : "invalid or expired");
+			return 1;
+		}
+		setenv("SQM_NPU_ACTOR", who, 1);
+	}
+
 	const char *sub = (argc >= 2) ? argv[1] : "status";
 	int lock_fd = -1;
 	int rc = 2;
@@ -2549,7 +2824,18 @@ int sqm_npu_ctl_main(int argc, char **argv)
 	const char *from_init_env = getenv("SQM_NPU_FROM_INIT");
 	bool from_init = (from_init_env && !strcmp(from_init_env, "1"));
 
-	if (sqm_ctl_cmd_is_mutating(sub, argc, argv)) {
+	bool is_mutating = sqm_ctl_cmd_is_mutating(sub, argc, argv);
+	bool need_lock = is_mutating || !strcmp(sub, "history");
+
+	/* Without a session token the operation cannot be attributed to a
+	 * logged-in operator.  Never fall back to a privileged-looking name:
+	 * sqm_ctl_audit.c records these as "unattributed".  The LuCI view
+	 * always supplies --session= through withSession(). */
+	if (is_mutating && (!session_arg || !*session_arg) && !from_init)
+		fprintf(stderr,
+			"sqm-npu-ctl: warning: no --session=; this operation is recorded as unattributed\n");
+
+	if (need_lock) {
 		lock_fd = sqm_ctl_lock_acquire();
 		if (lock_fd < 0) {
 			fprintf(stderr, "sqm-npu-ctl: failed to lock %s: %s\n",
@@ -2560,6 +2846,15 @@ int sqm_npu_ctl_main(int argc, char **argv)
 
 	if (!strcmp(sub, "status")) {
 		rc = cmd_status_json();
+	} else if (!strcmp(sub, "history")) {
+		rc = cmd_history_json(argc, argv);
+	} else if (!strcmp(sub, "history-rollback")) {
+		rc = cmd_history_rollback(argc, argv);
+		need_procd_notify = (rc == 0 && !from_init);
+	} else if (!strcmp(sub, "alerts")) {
+		rc = cmd_alerts_json(argc, argv);
+	} else if (!strcmp(sub, "alerts-ack")) {
+		rc = cmd_alerts_ack(argc, argv);
 	} else if (!strcmp(sub, "mac-snap")) {
 		rc = cmd_mac_snap_json(argc, argv);
 	} else if (!strcmp(sub, "mac-clear")) {
@@ -2673,12 +2968,18 @@ int sqm_npu_ctl_main(int argc, char **argv)
 		rc = zc_npu_sqm_cmd("reset-stats\n", 12U) == 0 ? 0 : 1;
 	} else {
 		fprintf(stderr,
-			"Usage: sqm-npu-ctl <status|mac-snap [start end]|mac-clear [mac|all]|"
+			"Usage: sqm-npu-ctl <status|history [limit]|history-rollback <id>|"
+			"alerts|alerts-ack <id|all>|mac-snap [start end]|mac-clear [mac|all]|"
 			"hist-flush [--force]|hist-clear <all|before date|start [end]>|"
 			"sync-mac-policy|connections|apply|start|stop|oaf-reload|set-weights|"
 			"flow-limit|app-limit|host-limit|unlearn|whitelist-add|whitelist-del|reset-stats>\n");
 		rc = 2;
 	}
+
+	/* Record successful (and config-mutating failed) operations while the
+	 * control lock is still held so the snapshot/diff is serialized. */
+	if (is_mutating && strcmp(sub, "history-rollback") != 0)
+		(void)sqm_audit_after_command(sub, argc, argv, rc);
 
 	sqm_ctl_lock_release(lock_fd);
 	/* Notify procd AFTER releasing global lock so SIGTERM->hist-flush cannot deadlock */

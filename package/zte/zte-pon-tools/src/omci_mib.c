@@ -88,6 +88,7 @@ struct me_spec {
 #define A_RO_DEF1(i, b0)	{ (i), 1,   false, false, true,  CREATE_NONE, 0, {(b0),0,0,0}, 1 }
 #define A_RW_DEF1(i, b0)	{ (i), 1,   true,  false, true,  CREATE_NONE, 0, {(b0),0,0,0}, 1 }
 #define A_RO_RT(i, l)		{ (i), (l), false, false, false, CREATE_NONE, 0, {0}, 0 }
+#define A_RW_RT(i, l)		{ (i), (l), true,  false, false, CREATE_NONE, 0, {0}, 0 }
 #define A_TBL_RO(i, rlen)	{ (i), (rlen), false, true, false, CREATE_NONE, 0, {0}, 0 }
 #define A_TBL_RW(i, rlen)	{ (i), (rlen), true,  true, false, CREATE_NONE, 0, {0}, 0 }
 #define A_END			{ 0, 0, false, false, false, CREATE_NONE, 0, {0}, 0 }
@@ -272,8 +273,20 @@ static const struct me_spec g_me_specs[] = {
 	{ 346, ORIGIN_OLT, ACTS_PM,
 	  { A_RO(1,1), A_RW_REQ(2,2,0), A_RO_RT(3,4), A_RO_RT(4,4),
 	    A_RO_RT(5,4), A_RO_RT(6,4), A_RO_RT(7,4), A_END } },
+	/* ME 350: Huawei ONT Image Mode (runtime-only singleton 0, excluded from MIB Upload) */
+	{ 350, ORIGIN_ONU, ACTS_ONU_RW,
+	  { A_RW_RT(1,1), A_RO_RT(2,1), A_RW_RT(3,1), A_RW_RT(4,1),
+	    A_RO_RT(5,2), A_RW_RT(6,4), A_RO_RT(7,1), A_RW_RT(8,4),
+	    A_RW_RT(9,4), A_RO_RT(10,2), A_RO_RT(11,2), A_RO_RT(12,1),
+	    A_RO_RT(13,2), A_RO_RT(14,4), A_RW_RT(15,6), A_RO_RT(16,1), A_END } },
 	{ 351, ORIGIN_OLT, ACTS_PM,
 	  { A_RO(1,1), A_RW_REQ(2,2,0), A_END } },
+	/* ME 373: Huawei Extended ONT2 Ability (runtime-only singleton 0, excluded from MIB Upload) */
+	{ 373, ORIGIN_ONU, ACTS_GET,
+	  { A_RO_RT(1,2), A_RO_RT(2,2), A_RO_RT(3,2), A_RO_RT(4,2),
+	    A_RO_RT(5,2), A_RO_RT(6,2), A_RO_RT(7,2), A_RO_RT(8,2),
+	    A_RO_RT(9,2), A_RO_RT(10,4), A_RO_RT(11,4), A_RO_RT(12,2),
+	    A_RO_RT(13,2), A_RO_RT(14,2), A_RO_RT(15,2), A_RO_RT(16,2), A_END } },
 	{ 426, ORIGIN_OLT, ACTS_PM,
 	  { A_RO(1,1), A_RW_REQ(2,16,0), A_RO_RT(3,8), A_RO_RT(4,8), A_RO_RT(5,8),
 	    A_RO_RT(6,8), A_RO_RT(7,8), A_RO_RT(8,8), A_RO_RT(9,8), A_RO_RT(10,8),
@@ -569,6 +582,53 @@ static void set_ascii(struct zte_omci_me *e, uint8_t idx, const char *s)
 	if (n > e->attrs[idx].len)
 		n = e->attrs[idx].len;
 	memcpy(e->attrs[idx].val, s, n);
+}
+
+/*
+ * LOID and password to report. Behind a ZWRT FTTR master (it said so in OLT-G
+ * this session) the FTTR LOID is reported, but only when this ONU was made an
+ * FTTR slave locally (pon.main.fttr_slave '1', default '0'): any OLT can send
+ * that equipment ID, and the carrier LOID must never be swapped on its word
+ * alone. A master that checks the LOID sends OLT-G before it asks, so with
+ * fttr_slave on it never sees the carrier LOID. One in the default legacy mode
+ * sends OLT-G only after the first MIB upload of a session: that upload still
+ * carries the configured carrier LOID, which the master ignores.
+ */
+static bool use_fttr_loid(const struct zte_pond_ctx *ctx)
+{
+	return ctx->cfg.fttr_slave && ctx->olt_is_zwrt_fttr;
+}
+
+static const char *report_loid(const struct zte_pond_ctx *ctx)
+{
+	return use_fttr_loid(ctx) ? ctx->cfg.fttr_loid : ctx->cfg.loid;
+}
+
+static const char *report_loid_passwd(const struct zte_pond_ctx *ctx)
+{
+	return use_fttr_loid(ctx) ? ctx->cfg.fttr_loid_passwd : ctx->cfg.loid_passwd;
+}
+
+/* ONU-G 10/11, ME 65529 2/3 and ME 65530 2/3 */
+static void refresh_loid_attrs(struct zte_pond_ctx *ctx)
+{
+	struct zte_omci_me *e;
+
+	e = mib_find(ctx, 256, 0);
+	if (e) {
+		set_ascii(e, 10, report_loid(ctx));
+		set_ascii(e, 11, report_loid_passwd(ctx));
+	}
+	e = mib_find(ctx, 65529, 0U);
+	if (e) {
+		set_ascii(e, 2, report_loid(ctx));
+		set_ascii(e, 3, report_loid_passwd(ctx));
+	}
+	e = mib_find(ctx, 65530, 0U);
+	if (e) {
+		set_ascii(e, 2, report_loid(ctx));
+		set_ascii(e, 3, report_loid_passwd(ctx));
+	}
 }
 
 static void encode_operator_id(uint8_t dst[4], const char *src)
@@ -1069,21 +1129,26 @@ static void me332_resolve_mode_and_crypto(const struct zte_pond_ctx *ctx,
 	}
 
 	/*
-	 * AUTO negotiation:
-	 *  - Huawei MA5800 (HWTC) advertising HMAC-SHA-256 (0x02), or any OLT
-	 *    advertising HMAC-SHA-256 without AES-CMAC-128 -> ITU-HMAC-SHA256
-	 *  - ZTE OLT (ZTEG) -> 17B row prefix + AES-CMAC-128
-	 *  - Standard ITU-T OLT -> 16B row + AES-CMAC-128
+	 * AUTO negotiation (ITU-T G.988 §9.13.11 strongest mutual algorithm):
+	 *  - ZTE OLT (ZTEG) -> 17B row prefix + AES-CMAC-128 (unless HMAC-only)
+	 *  - Any non-ZTEG OLT advertising HMAC-SHA-256 (0x02), including Huawei
+	 *    MA5800 which triggers ME 332 Step 1 before setting OLT-G (class 131)
+	 *    so olt_vendor_id is still empty -> ITU-HMAC-SHA256
+	 *  - Standard ITU-T OLT advertising AES-CMAC-128 only -> 16B row + AES-CMAC-128
 	 */
-	if ((cap & 0x02U) != 0U &&
-	    ((cap & 0x01U) == 0U || strncasecmp(ctx->olt_vendor_id, "HWTC", 4) == 0)) {
-		*out_mode = ZTE_ENH_ROW_ITU_HMAC_SHA256;
-		*out_crypto = ZTE_ESC_CRYPTO_HMAC_SHA256;
-		return;
-	}
 	if (strncasecmp(ctx->olt_vendor_id, "ZTEG", 4) == 0) {
+		if ((cap & 0x02U) != 0U && (cap & 0x01U) == 0U) {
+			*out_mode = ZTE_ENH_ROW_ITU_HMAC_SHA256;
+			*out_crypto = ZTE_ESC_CRYPTO_HMAC_SHA256;
+			return;
+		}
 		*out_mode = ZTE_ENH_ROW_ZTE17;
 		*out_crypto = ZTE_ESC_CRYPTO_AES_CMAC_128;
+		return;
+	}
+	if ((cap & 0x02U) != 0U) {
+		*out_mode = ZTE_ENH_ROW_ITU_HMAC_SHA256;
+		*out_crypto = ZTE_ESC_CRYPTO_HMAC_SHA256;
 		return;
 	}
 	*out_mode = ZTE_ENH_ROW_ITU16;
@@ -1201,7 +1266,7 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	const uint8_t *psks[2];
 	enum zte_enh_row_mode matched_mode = ctx->esc_active_mode;
 	enum zte_esc_crypto matched_crypto = ctx->esc_active_crypto;
-	size_t ncand = 0, rx_len, r, ci, pi;
+	size_t ncand = 0, rx_len, r, ci, pi, npsk;
 	bool matched = false, ok;
 	uint8_t st;
 
@@ -1269,8 +1334,16 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	derive_active_psk(&ctx->cfg, psk_cfg);
 	psks[0] = psk_cfg;
 	psks[1] = psk_zero;
+	/*
+	 * The stock ONU checks the OLT result against its one configured PSK
+	 * and goes to state 4 on a mismatch. The all-zero retry is kept only
+	 * for the SN-derived default, which is no secret anyway: with a custom
+	 * PSK it would let an OLT that does not know the PSK pass. "zero"
+	 * already is psks[0].
+	 */
+	npsk = ctx->cfg.enh_psk_src == ZTE_PSK_SN_SN ? 2U : 1U;
 
-	for (pi = 0; pi < 2U && !matched; pi++) {
+	for (pi = 0; pi < npsk && !matched; pi++) {
 		for (ci = 0; ci < ncand && !matched; ci++) {
 			if (me332_compute_auth_result(psks[pi], olt_tbl, onu_tbl,
 						      cands[ci].mode, cands[ci].crypto,
@@ -1337,6 +1410,61 @@ static inline bool omci_enh_sec_active(const struct zte_pond_ctx *ctx)
 	       ctx->cfg.pon_mode != ZTE_PON_MODE_GPON;
 }
 
+static void apply_huawei_vendor_attrs(struct zte_pond_ctx *ctx)
+{
+	struct zte_omci_me *e;
+
+	/*
+	 * ITU-T G.988 §11.2.1 attribute mask is MSB-first (bit 15 = Attr 1):
+	 *   - ME 350 mask 0x0200 (0x8000 >> 6)  -> Attr 7  (1B default, or raw hex)
+	 *   - ME 373 mask 0x0004 (0x8000 >> 13) -> Attr 14 (2B default, or raw hex)
+	 */
+	e = mib_find(ctx, 350, 0U);
+	if (e) {
+		static const uint8_t att14_def[4] = { 0x01, 0x08, 0x01, 0x08 };
+		static const uint8_t att15_def[6] = { 0x05, 0x39, 0x77, 0x05, 0x39, 0x77 };
+
+		/* Stock Huawei HG8321R ME 350 defaults (Issue #599) */
+		set_u8(e, 1, 0x00U);
+		set_u8(e, 2, 0x02U);
+		set_u8(e, 3, 0x01U);
+		set_u8(e, 4, 0x02U);
+		set_u16(e, 5, 0x0000U);
+		set_u32(e, 6, 600UL);
+		set_u32(e, 8, 0x07ea0c1bUL);
+		memcpy(e->attrs[14].val, att14_def, sizeof(att14_def));
+		memcpy(e->attrs[15].val, att15_def, sizeof(att15_def));
+		set_u8(e, 16, 0x00U);
+
+		if (ctx->cfg.huawei_me350_attr7_raw_len > 0U &&
+		    ctx->cfg.huawei_me350_attr7_raw_len <= sizeof(e->attrs[7].val)) {
+			e->attrs[7].len = ctx->cfg.huawei_me350_attr7_raw_len;
+			memset(e->attrs[7].val, 0, sizeof(e->attrs[7].val));
+			memcpy(e->attrs[7].val, ctx->cfg.huawei_me350_attr7_raw,
+			       ctx->cfg.huawei_me350_attr7_raw_len);
+		} else {
+			e->attrs[7].len = 1U;
+			memset(e->attrs[7].val, 0, sizeof(e->attrs[7].val));
+			set_u8(e, 7, ctx->cfg.huawei_ont_image_mode);
+		}
+	}
+
+	e = mib_find(ctx, 373, 0U);
+	if (e) {
+		if (ctx->cfg.huawei_me373_attr14_raw_len > 0U &&
+		    ctx->cfg.huawei_me373_attr14_raw_len <= sizeof(e->attrs[14].val)) {
+			e->attrs[14].len = ctx->cfg.huawei_me373_attr14_raw_len;
+			memset(e->attrs[14].val, 0, sizeof(e->attrs[14].val));
+			memcpy(e->attrs[14].val, ctx->cfg.huawei_me373_attr14_raw,
+			       ctx->cfg.huawei_me373_attr14_raw_len);
+		} else {
+			e->attrs[14].len = 2U;
+			memset(e->attrs[14].val, 0, sizeof(e->attrs[14].val));
+			set_u16(e, 14, ctx->cfg.huawei_ext_ont2_ability);
+		}
+	}
+}
+
 void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 {
 	struct zte_omci_me *e;
@@ -1380,8 +1508,8 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 		set_ascii(e, 2, ctx->cfg.hw_ver);
 		memcpy(e->attrs[3].val, ctx->cfg.sn_bytes, 8);
 		set_u8(e, 4, 2); /* Priority + rate controlled */
-		set_ascii(e, 10, ctx->cfg.loid);
-		set_ascii(e, 11, ctx->cfg.loid_passwd);
+		set_ascii(e, 10, report_loid(ctx));
+		set_ascii(e, 11, report_loid_passwd(ctx));
 		set_u8(e, 12, ctx->auth_status >= 0 ? (uint8_t)ctx->auth_status : 0U);
 		set_u16(e, 13, 0x0003U);
 	}
@@ -1516,6 +1644,9 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 				if (g_me_specs[i].class_id == 332U &&
 				    !omci_enh_sec_active(ctx))
 					continue;
+				if (g_me_specs[i].class_id == 350U ||
+				    g_me_specs[i].class_id == 373U)
+					continue;
 				put_be16(row, g_me_specs[i].class_id);
 				put_be16(key, row_seq++);
 				tbl_insert_sorted(mt, key, 2U, row, 2U);
@@ -1537,19 +1668,24 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 		}
 	}
 
+	/* ME 350 & ME 373: Huawei vendor singletons (runtime-only, omitted from MIB Upload) */
+	(void)mib_instantiate(ctx, find_me_spec(350), 0U, false);
+	(void)mib_instantiate(ctx, find_me_spec(373), 0U, false);
+	apply_huawei_vendor_attrs(ctx);
+
 	/* ME 65529 & ME 65530: CTC Extended ONU Info & LOID Auth */
 	e = mib_instantiate(ctx, find_me_spec(65529), 0U, false);
 	if (e) {
 		memcpy(e->attrs[1].val, op_id, 4);
-		set_ascii(e, 2, ctx->cfg.loid);
-		set_ascii(e, 3, ctx->cfg.loid_passwd);
+		set_ascii(e, 2, report_loid(ctx));
+		set_ascii(e, 3, report_loid_passwd(ctx));
 	}
 
 	e = mib_instantiate(ctx, find_me_spec(65530), 0U, false);
 	if (e) {
 		memcpy(e->attrs[1].val, op_id, 4);
-		set_ascii(e, 2, ctx->cfg.loid);
-		set_ascii(e, 3, ctx->cfg.loid_passwd);
+		set_ascii(e, 2, report_loid(ctx));
+		set_ascii(e, 3, report_loid_passwd(ctx));
 		set_u8(e, 4, ctx->auth_status >= 0 ? (uint8_t)ctx->auth_status : 0U);
 	}
 }
@@ -1567,9 +1703,8 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 		set_ascii(e, 1, ctx->cfg.vendor_id);
 		set_ascii(e, 2, ctx->cfg.hw_ver);
 		memcpy(e->attrs[3].val, ctx->cfg.sn_bytes, 8);
-		set_ascii(e, 10, ctx->cfg.loid);
-		set_ascii(e, 11, ctx->cfg.loid_passwd);
 	}
+	refresh_loid_attrs(ctx);
 
 	e = mib_find(ctx, 257, 0);
 	if (e) {
@@ -1597,19 +1732,14 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 		set_ascii(e, 5, ctx->cfg.vendor_id);
 	}
 
-	e = mib_find(ctx, 65529, 0U);
-	if (e) {
-		memcpy(e->attrs[1].val, op_id, 4);
-		set_ascii(e, 2, ctx->cfg.loid);
-		set_ascii(e, 3, ctx->cfg.loid_passwd);
-	}
+	apply_huawei_vendor_attrs(ctx);
 
-	e = mib_find(ctx, 65530, 0U);
-	if (e) {
+	e = mib_find(ctx, 65529, 0U);
+	if (e)
 		memcpy(e->attrs[1].val, op_id, 4);
-		set_ascii(e, 2, ctx->cfg.loid);
-		set_ascii(e, 3, ctx->cfg.loid_passwd);
-	}
+	e = mib_find(ctx, 65530, 0U);
+	if (e)
+		memcpy(e->attrs[1].val, op_id, 4);
 
 	e = mib_find(ctx, 134, 1U);
 	if (e)
@@ -1647,6 +1777,23 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 	} else if (!omci_enh_sec_active(ctx) && e) {
 		e->used = false;
 	}
+}
+
+/*
+ * ME 134 attrs 9..11 (current address, mask, gateway) of the management host,
+ * so the OLT can read them with a Get. ONU-side values: no MIB data sync bump.
+ */
+void zte_omci_set_iphost_current(struct zte_pond_ctx *ctx, uint16_t eid,
+				 const uint8_t ip[4], const uint8_t mask[4],
+				 const uint8_t gw[4])
+{
+	struct zte_omci_me *e = mib_find(ctx, 134U, eid);
+
+	if (!e)
+		return;
+	memcpy(e->attrs[9].val, ip, 4U);
+	memcpy(e->attrs[10].val, mask, 4U);
+	memcpy(e->attrs[11].val, gw, 4U);
 }
 
 static bool is_datapath_me(uint16_t class_id)
@@ -1933,6 +2080,64 @@ static size_t resp_result_only(struct zte_pond_ctx *ctx, uint16_t tci,
 				&res, 1U, tx, tx_cap);
 }
 
+/*
+ * ZWRT FTTR slave marker, vendor-specific ME 65450 instance 0, read-only.
+ * Answered to Get only when the OLT is a ZWRT FTTR master. It is not in the
+ * MIB: the MIB upload never shows it, and every other action, or a Get from
+ * another OLT, gets the answer of any unknown ME.
+ *   attr 1: "ZWRT"
+ *   attr 2: capability bits, bit 0 = the management VLAN host is wanted
+ *   attr 3: MAC of the PON netdev (pon.<vid> inherits it), zero if unknown
+ */
+#define ZWRT_MARKER_CLASS	65450U
+#define ZWRT_MARKER_MASK	0xE000U
+#define ZWRT_CAP_MGMT_VLAN	0x0001U
+
+static size_t zwrt_marker_get(struct zte_pond_ctx *ctx, uint16_t tci,
+			      uint8_t action, uint8_t dev_id,
+			      uint16_t class_id, uint16_t entity_id,
+			      uint16_t req_mask, uint8_t *tx, size_t tx_cap)
+{
+	static const uint8_t zero6[6];
+	uint16_t mask = req_mask & ZWRT_MARKER_MASK;
+	uint8_t body[32];
+	size_t vlen = 0;
+
+	memset(body, 0, sizeof(body));
+	body[0] = OMCI_RES_SUCCESS;
+	put_be16(&body[1], mask);
+	if (mask & attr_bit(1)) {
+		memcpy(&body[3U + vlen], "ZWRT", 4U);
+		vlen += 4U;
+	}
+	if (mask & attr_bit(2)) {
+		bool want = ctx->cfg.mgmt_vlan == ZTE_MGMT_VLAN_ANY ||
+			    (ctx->cfg.mgmt_vlan == ZTE_MGMT_VLAN_AUTO &&
+			     ctx->cfg.fttr_slave);
+
+		put_be16(&body[3U + vlen], want ? ZWRT_CAP_MGMT_VLAN : 0U);
+		vlen += 2U;
+	}
+	if (mask & attr_bit(3)) {
+		memcpy(&body[3U + vlen],
+		       ctx->local_mac_live ? ctx->local_mac : zero6, 6U);
+		vlen += 6U;
+	}
+	ctx->last_tx = (struct zte_pond_last_tx){
+		true, tci, class_id, entity_id, action, OMCI_RES_SUCCESS
+	};
+	if (dev_id == 0x0bU) {
+		/* Extended: empty optional/execution masks before the values */
+		memmove(&body[7], &body[3], vlen);
+		put_be16(&body[3], 0U);
+		put_be16(&body[5], 0U);
+		return format_omci_resp(tci, action, dev_id, class_id, entity_id,
+					body, 7U + vlen, tx, tx_cap);
+	}
+	return format_omci_resp(tci, action, dev_id, class_id, entity_id,
+				body, 32U, tx, tx_cap);
+}
+
 /* The OLT sends whole seconds, so a smaller difference says nothing */
 #define OLT_TIME_MIN_STEP_S	2
 
@@ -1943,6 +2148,14 @@ static size_t resp_result_only(struct zte_pond_ctx *ctx, uint16_t tci,
  */
 #define OLT_TIME_MAX_BACKWARD_S	(24LL * 3600LL)
 #define OLT_TIME_MAX_FORWARD_S	(5LL * 365LL * 24LL * 3600LL)
+
+/* The caller answers the OLT, main.c takes the link down a bit later */
+void zte_olt_reboot_request(struct zte_pond_ctx *ctx)
+{
+	if (ctx->olt_reboot_due_ms == 0U)
+		ctx->olt_reboot_due_ms = zte_mono_ms() +
+					 ZTE_OLT_REBOOT_DELAY_MS;
+}
 
 /* true when this Reboot may take the link down; counts the allowed ones */
 bool zte_olt_reboot_allowed(struct zte_olt_reboot_guard *g, uint64_t now_ms)
@@ -2348,9 +2561,27 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 					if (idx == 1U)
 						copy_trimmed_ascii(v, 4U, ctx->olt_vendor_id,
 								   sizeof(ctx->olt_vendor_id));
-					else if (idx == 2U)
+					else if (idx == 2U) {
+						bool was = use_fttr_loid(ctx);
+						bool claimed = ctx->olt_is_zwrt_fttr;
+
 						copy_trimmed_ascii(v, 20U, ctx->olt_equipment_id,
 								   sizeof(ctx->olt_equipment_id));
+						/* Before the master reads the LOID */
+						ctx->olt_is_zwrt_fttr =
+							strcmp(ctx->olt_equipment_id, "ZWRT-FTTR") == 0;
+						if (ctx->olt_is_zwrt_fttr && !claimed &&
+						    !ctx->cfg.fttr_slave)
+							zte_pond_log_event(ctx, "auth",
+									   "OLT says it is a ZWRT FTTR master, but fttr_slave is off: keeping the carrier LOID");
+						if (use_fttr_loid(ctx) != was) {
+							refresh_loid_attrs(ctx);
+							zte_pond_log_event(ctx, "auth",
+									   "OLT is %sa ZWRT FTTR master: reporting the %s LOID",
+									   use_fttr_loid(ctx) ? "" : "not ",
+									   use_fttr_loid(ctx) ? "FTTR" : "carrier");
+						}
+					}
 					else if (idx == 3U)
 						copy_trimmed_ascii(v, 14U, ctx->olt_version,
 								   sizeof(ctx->olt_version));
@@ -2389,6 +2620,9 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		mib_inc_sync(ctx);
 		if (is_datapath_me(class_id))
 			mark_datapath_dirty(ctx);
+		/* IP options / static address of the management host */
+		if (class_id == 134U)
+			ctx->mgmt_dirty = true;
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,
 					       OMCI_RES_SUCCESS, tx, tx_cap);
@@ -2454,6 +2688,13 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 						       class_id, entity_id,
 						       OMCI_RES_PARAM_ERROR, tx, tx_cap);
+			return 0;
+		}
+		if (action == OMCI_ACT_GET && class_id == ZWRT_MARKER_CLASS &&
+		    entity_id == 0U && ctx->olt_is_zwrt_fttr) {
+			*tx_len_out = zwrt_marker_get(ctx, tci, action, dev_id,
+						      class_id, entity_id,
+						      get_be16(payload), tx, tx_cap);
 			return 0;
 		}
 		if (!e) {
@@ -2614,12 +2855,20 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 	}
 
 	case OMCI_ACT_TEST: {
-		uint8_t test_type = (payload_len >= 1U) ? payload[0] : 0x07U;
+		/*
+		 * Support both general/OEM layout (test type 0x07 in payload[0]) and
+		 * ITU-T G.988 A.2.18/A.3.18 optical line supervision (2-byte test
+		 * config header + test type bits 3..0 = 0x07 in payload[2], as used
+		 * by Huawei MA5800 OLTs).
+		 */
+		uint8_t first = (payload_len >= 1U) ? payload[0] : 0x07U;
+		bool is_self_test = ((first & 0x0fU) == 0x07U) ||
+				    (payload_len >= 3U && (payload[2] & 0x0fU) == 0x07U);
 
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,
 					       OMCI_RES_SUCCESS, tx, tx_cap);
-		if (class_id == 263U && test_type == 0x07U) {
+		if (class_id == 263U && is_self_test) {
 			uint8_t tlv[15];
 			struct zte_omci_me *anig = mib_find_aliased(ctx, 263U, entity_id);
 			bool live = anig_read_and_encode_ddm(ctx, anig, tlv);
@@ -2629,7 +2878,7 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 			zte_pond_log_event(ctx, "omci",
 					   "ANI-G Test(0x07) -> queued TestResult (TCI=%#06x, ddm=%s)",
 					   (unsigned int)tci, live ? "live" : "default");
-		} else if (class_id == 256U && test_type == 0x07U) {
+		} else if (class_id == 256U && is_self_test) {
 			static const uint8_t ok_res[1] = { 0x55U };
 
 			mib_queue_test_result(ctx, tci, dev_id, class_id,
@@ -2660,10 +2909,8 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		 * away before they deactivate it. Answer now, main.c registers
 		 * the ONU again once the response is out.
 		 */
-		if (class_id == 256U && entity_id == 0U &&
-		    ctx->olt_reboot_due_ms == 0U)
-			ctx->olt_reboot_due_ms = zte_mono_ms() +
-						 ZTE_OLT_REBOOT_DELAY_MS;
+		if (class_id == 256U && entity_id == 0U)
+			zte_olt_reboot_request(ctx);
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,
 					       OMCI_RES_SUCCESS, tx, tx_cap);

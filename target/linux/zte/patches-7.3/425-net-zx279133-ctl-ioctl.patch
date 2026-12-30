@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/include/uapi/linux/zte_npu_ctl.h
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,448 @@
 +/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_ZTE_NPU_CTL_H
 +#define _UAPI_LINUX_ZTE_NPU_CTL_H
@@ -419,6 +419,14 @@
 +/* Hardware QoS & RED queue telemetry snapshot (0x0d) */
 +#define ZTE_NPU_QOS_TELEM_F_HW_READY	(1U << 0)
 +#define ZTE_NPU_QOS_TELEM_F_RED_VALID	(1U << 1)
++/* Byte-counter sources in flags, independent of link and RED status.
++ * Each direction has bits 0..5 for SSCH, 6 for PON and 7 for USB.
++ * The high byte changes on USB rebind when USB contributes bytes.
++ */
++#define ZTE_NPU_QOS_TELEM_UL_SHIFT	8U
++#define ZTE_NPU_QOS_TELEM_DL_SHIFT	16U
++#define ZTE_NPU_QOS_TELEM_USB_SEQ_SHIFT	24U
++#define ZTE_NPU_QOS_TELEM_SOURCES_MASK	(0xffffffU << 8)
 +
 +struct zte_npu_qos_telemetry {
 +	__u32 version;
@@ -2933,7 +2941,7 @@
  	return np && np->eth ? atomic64_read(&np->eth->rx_sqm_port_hints) : 0ULL;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -283,6 +283,8 @@
+@@ -291,6 +291,8 @@
  	if (eth->multi_port_mode)
  		zx279133_wan_port_schedule_sync(eth);
  
@@ -2942,7 +2950,7 @@
  	return 0;
  
  err_route_off:
-@@ -304,6 +306,11 @@
+@@ -312,6 +314,11 @@
  
  	if (!eth->hardware_prepared)
  		return;
@@ -2954,7 +2962,7 @@
  
  	zx279133_xmac_stats_stop(eth);
  	zx279133_ptp_stop(eth);
-@@ -1586,6 +1593,8 @@
+@@ -1594,6 +1601,8 @@
  	INIT_WORK(&eth->rx_mode_work, zx279133_rx_mode_work);
  	INIT_WORK(&eth->wan_port_work, zx279133_wan_port_work_fn);
  	seqcount_init(&eth->l2br_seq);
